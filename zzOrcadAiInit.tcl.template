@@ -1,0 +1,18 @@
+# zzOrcadAiInit.tcl -- starts the OrCAD layout engine for Claude when Capture
+# starts. Written by install.ps1. To turn it off run uninstall.bat, or delete
+# this file from tools\capture\tclscripts\capAutoLoad.
+after idle {
+    set ::orcadai_home {@@HOME@@}
+    if {[file exists [file join $::orcadai_home server.tcl]]} {
+        if {[catch {
+            source [file join $::orcadai_home server.tcl]
+            ::orcadai::serve {@@ALLOW@@}
+        } msg]} {
+            puts "OrCAD engine for Claude not started: $msg"
+        } else {
+            puts $msg
+        }
+    } else {
+        puts "OrCAD engine for Claude not started: [file join $::orcadai_home server.tcl] not found"
+    }
+}

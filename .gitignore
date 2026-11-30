@@ -1,0 +1,27 @@
+# company / project data: never commit
+engine/site_config.tcl
+site_config.json
+cis_cache.tsv
+cis_dump_raw.txt
+device_data/
+pin_rules/
+!examples/**
+!tests/fixtures/**
+*.DSN
+!engine/_template/EMPTY.DSN
+*.DBK
+*.OLB
+*.BOM
+*.xlsx
+*.pdf
+pstx*.dat
+exports/
+snapshots/
+style/
+pdf_tmp/
+mcp_design.json
+page.json
+write_allow_extra.txt
+backup_*/
+*.mcpb
+node_modules/
