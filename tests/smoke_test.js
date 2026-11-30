@@ -81,5 +81,19 @@ test("pwr_sequence: a rail_order from device_data is checked against the worked-
   assert.ok(typeof PSEQ.report(an) === "string");
 });
 
+test("0.7.32: the drawing helpers are in run_engine's list and description; 63 tools", () => {
+  const M = require(path.join(S, "index.js"));
+  assert.strictEqual(M.TOOLS.length, 63);
+  const t = M.TOOLS.find((x) => x.name === "run_engine");
+  const en = t.inputSchema.properties.command.enum;
+  for (const c of ["eco.cap_row", "wire.path", "page.clear", "page.clear_wires", "page.rename", "page.clone", "page.clone_region",
+    "page.hide_empty", "page.dedupe_symbols", "part.texts_at", "sys.expect_design", "page.text_overlaps", "page.fix_texts", "page.rail_legs"]) {
+    assert.ok(en.includes(c), c);
+    assert.ok(new RegExp(c.replace(".", "\\.") + "[ ,).]").test(t.description), "described: " + c);
+  }
+  assert.strictEqual(new Set(en).size, en.length);
+  for (const n of ["open_design", "engine_reload"]) assert.ok(M.TOOLS.find((x) => x.name === n), n);
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail ? 1 : 0;

@@ -10,7 +10,8 @@
 "use strict";
 
 const AUTO_NET = /^N\d{3,}$/;
-const GROUND_NET = /^(0|GND\w*|\w*_GND|AGND\w*|DGND\w*|PGND\w*|VSS\w*|GND_\w+)$/i;
+// 0.7.26: also <prefix>_AGND / _DGND / _PGND / _SGND, e.g. SIO_AGND, with an optional _suffix
+const GROUND_NET = /^(0|GND\w*|\w*_GND|AGND\w*|DGND\w*|PGND\w*|VSS\w*|GND_\w+|\w+_[ADPS]GND(_\w+)?)$/i;
 const CAP_VALUE = /^(NL\/)?\s*\d+(\.\d+)?\s*[pnuµm]?F\b/i;
 
 const isAuto = (n) => AUTO_NET.test(n);

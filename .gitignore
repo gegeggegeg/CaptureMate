@@ -3,6 +3,9 @@ engine/site_config.tcl
 site_config.json
 cis_cache.tsv
 cis_dump_raw.txt
+libs/
+alt_parts.tcl
+*_CACHE.OLB
 device_data/
 pin_rules/
 !examples/**

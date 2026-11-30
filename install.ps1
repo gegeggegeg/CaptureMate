@@ -23,8 +23,8 @@ Say ''
 if (-not $EngineDir) {
     Say '引擎資料夾：引擎程式放在這裡，而且 Claude 只能修改這個資料夾（含子資料夾）裡的 .DSN。'
     Say '請用專門放「設計副本」的資料夾，不要選放正式設計的地方。'
-    $in = Read-Host '引擎資料夾 [直接按 Enter = D:\claude]'
-    if ([string]::IsNullOrWhiteSpace($in)) { $EngineDir = 'D:\claude' } else { $EngineDir = $in.Trim().Trim('"') }
+    $in = Read-Host '引擎資料夾 [直接按 Enter = C:\CaptureMate]'
+    if ([string]::IsNullOrWhiteSpace($in)) { $EngineDir = 'C:\CaptureMate' } else { $EngineDir = $in.Trim().Trim('"') }
 }
 try { $EngineDir = [System.IO.Path]::GetFullPath($EngineDir).TrimEnd('\') } catch { Fail "無效的路徑：$EngineDir" }
 if ($EngineDir -match '[\[\]\{\}\*\?]') { Fail "資料夾路徑不能含有 [ ] { } * ? 這些字元：$EngineDir" }
@@ -83,7 +83,7 @@ if (Test-Path $cacheDst) {
 # Tcl paths use forward slashes. The write pattern (Tcl string match, case
 # ignored) matches any .DSN inside the engine folder: each backslash is
 # escaped so it only matches a real backslash, never another character, so
-# a look-alike folder such as D:\claude_prod is not allowed.
+# a look-alike folder such as C:\CaptureMate_prod is not allowed.
 $tclHome = $EngineDir -replace '\\', '/'
 $allow = ($EngineDir -replace '\\', '\\') + '\\*.DSN'
 $init = Get-Content -Raw -Encoding UTF8 -Path (Join-Path $here 'zzOrcadAiInit.tcl.template')

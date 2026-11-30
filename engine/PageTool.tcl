@@ -596,7 +596,16 @@ proc ::pagetool::delete_page_now {target pages} {
     set open ""
     catch {
         set ap [GetActivePage]
-        if {$ap ne "" && $ap ne "NULL"} { set open [cstr $ap GetName] }
+        if {$ap ne "" && $ap ne "NULL"} {
+            # 0.7.29: a page window of another design does not stand in the way
+            set mine 1
+            catch {
+                set dap [::orcadai::design_path $ap]
+                set dme [lindex [::orcadai::pg_design] 1]
+                if {[string tolower [file normalize $dap]] ne [string tolower [file normalize $dme]]} { set mine 0 }
+            }
+            if {$mine} { set open [cstr $ap GetName] }
+        }
     }
     if {$open ne ""} {
         error "頁面視窗沒有關閉（目前開著 $open）。請先關閉所有頁面分頁再刪除"

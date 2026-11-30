@@ -351,3 +351,9 @@ if {[catch {source -encoding utf-8 [file join $::orcadai::srv::dir FixTools.tcl]
 
 # a row of IC pins filled in one go (BlockFill.tcl)
 source -encoding utf-8 [file join $::orcadai::srv::dir BlockFill.tcl]
+
+# 0.7.25: open_design, reload, lib.pins, eco.place_pin (MateTools.tcl); needs
+# RunTools.tcl and EcoTools.tcl. A load error must not stop the engine.
+if {[catch {source -encoding utf-8 [file join $::orcadai::srv::dir MateTools.tcl]} ::orcadai::srv::mate_err]} {
+    puts "CaptureMate: MateTools.tcl not loaded: $::orcadai::srv::mate_err"
+}

@@ -2,8 +2,8 @@
   "manifest_version": "0.2",
   "name": "orcad-engine",
   "display_name": "CaptureMate",
-  "version": "0.7.24",
-  "description": "Unofficial (not affiliated with Cadence). CaptureMate: lets Claude read and edit OrCAD Capture 22.1 schematics through the engine running inside Capture (installed with install.bat): design queries and checks, electrical rule check with stuffing options and BOM what-if (erc_check), power-up order with diagram (pwr_sequence), one-call recheck against a baseline with change list (recheck), net check, batch net rename, page insert/delete/renumber, GPIO and connector list export to Excel, X7R capacitor replacement (keeps NL markings) and NL marking, netlist diff, verified batch edits with rollback, decap rows, PDF export of the whole design with bookmarks in the background with a page-count guard (export_pdf / export_pdf_status, needs Ghostscript); read_page of a region only; Allegro netlist look-up without Capture (netlist_query); off-page to net name with the pins reconnected (offpage_to_alias); check before netlist / BOM release against the CIS database, BOM report and netlist footprints (prenetlist_check); differential-pair check (diffpair_check); dry_run preview of every drawing tool and apply_batch; capacitor / ESD voltage ratings against the rails (rating_check); symbols and parts drawn on top of each other (overlap_check); IC pins against datasheet rule files (pin_rules_check); real-Capture self test on a design copy (selftest); house drawing-style rules, used when placing parts and checked with style_check; run_engine runs the engine's ECO helpers (off-page, NC, part swap, notes on a page, wires / net names / power and ground symbols at coordinates, rail Voltage properties, NL colour, part properties ...); notes with place_note / list_notes / delete_note directly.",
+  "version": "0.7.32",
+  "description": "Unofficial (not affiliated with Cadence). CaptureMate: lets Claude read and edit OrCAD Capture 22.1 schematics through the engine running inside Capture (installed with install.bat): design queries and checks, electrical rule check with stuffing options and BOM what-if (erc_check), power-up order with diagram (pwr_sequence), one-call recheck against a baseline with change list (recheck), net check, batch net rename, page insert/delete/renumber, GPIO and connector list export to Excel, X7R capacitor replacement (keeps NL markings) and NL marking, netlist diff, verified batch edits with rollback, decap rows, PDF export of the whole design with bookmarks in the background with a page-count guard (export_pdf / export_pdf_status, needs Ghostscript); read_page of a region only; Allegro netlist look-up without Capture (netlist_query); off-page to net name with the pins reconnected (offpage_to_alias); check before netlist / BOM release against the CIS database, BOM report and netlist footprints (prenetlist_check); differential-pair check (diffpair_check); dry_run preview of every drawing tool and apply_batch; capacitor / ESD voltage ratings against the rails (rating_check); symbols and parts drawn on top of each other (overlap_check); IC pins against datasheet rule files (pin_rules_check); real-Capture self test on a design copy (selftest); house drawing-style rules, used when placing parts and checked with style_check; open_design opens a project or design by its path; apply_batch places a whole page of database parts in one call (place_db, by placement point or by a pin); run_engine runs the engine's ECO helpers (off-page, NC, part swap, notes on a page, wires / net names / power and ground symbols at coordinates, rail Voltage properties, NL colour, part properties ...); notes with place_note / list_notes / delete_note directly. Engine 0.7.29-0.7.32: wire.path (polylines with a join check), eco.cap_row (decoupling rows), page.clone / page.clone_region (copy a drawn page, or one block of a page such as one regulator phase, under new references with a connectivity check), page.clear / page.rename, text and symbol overlap checks.",
   "author": {
     "name": "Peter Chen"
   },
@@ -119,6 +119,12 @@
     },
     {
       "name": "new_design"
+    },
+    {
+      "name": "open_design"
+    },
+    {
+      "name": "engine_reload"
     },
     {
       "name": "check_page_numbers"

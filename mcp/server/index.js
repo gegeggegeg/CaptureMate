@@ -31,7 +31,7 @@ const HOST = "127.0.0.1";
 const TIMEOUT_MS = parseInt(process.env.ORCAD_TIMEOUT_MS || "180000", 10);
 // how long a design index is reused before it is read again from Capture
 const INDEX_TTL_MS = parseInt(process.env.ORCAD_INDEX_TTL_MS || "120000", 10);
-const VERSION = "0.7.24";
+const VERSION = "0.7.32";
 // One code base, several installable packages: CM_PACK picks the tools a package exposes.
 const PACKS = {
   erc: { name: "capturemate-erc", tools: ["status", "design_summary", "erc_check", "level_check"],
@@ -222,11 +222,69 @@ async function diffDesign(a) {
 
 // -------------------------------------------------------------------- batch
 
-const BATCH_OPS = ["add_pullup", "add_pulldown", "add_decap", "add_series", "add_decap_row", "place_part",
-  "connect_pin_to_net", "route_wire", "route_net", "remove_part"];
+const BATCH_OPS = ["add_pullup", "add_pulldown", "add_decap", "add_series", "add_decap_row", "place_part", "place_db",
+  "connect_pin_to_net", "route_wire", "route_net", "remove_part", "move_part"];
+
+// an engine older than the MCP server does not know the newer tools / commands
+function olderEngineHint(e, what) {
+  const m = String((e && e.message) || e);
+  if (/unknown tool '|unknown command '/.test(m)) {
+    return new Error(`${m.split("\n")[0]} -- the engine files in Capture are older than this extension (${what} needs engine 0.7.25): copy the engine folder of CaptureMate_Full_${VERSION} over the engine folder, then restart Capture or source server.tcl in its Command Window`);
+  }
+  return e instanceof Error ? e : new Error(m);
+}
+
+// 0.7.25: a database part inside a batch (run_engine eco.place_db / eco.place_pin),
+// by placement point (x, y in inches) or by one of its pins (pin + pin_x, pin_y in database units)
+// mirror: true / 1 / 'v' = top-bottom, 'h' = left-right (engine 0.7.28), 'hv' = both
+function mirrorArg(m) {
+  if (m === true || m === 1 || m === "1") return 1;
+  if (typeof m === "string" && /^(h|v|hv|vh)$/i.test(m)) return m.toLowerCase();
+  return 0;
+}
+
+async function placeDb(a) {
+  const pn = String(a.part_number || "").trim();
+  if (!pn) throw new Error("place_db: part_number is missing");
+  const rot = a.rotation || 0;
+  if (![0, 1, 2, 3].includes(rot)) throw new Error("place_db: rotation is 0, 1, 2 or 3 (quarter turns)");
+  const byPin = a.pin !== undefined && a.pin !== "";
+  if (byPin && (!Number.isInteger(a.pin_x) || !Number.isInteger(a.pin_y))) throw new Error("place_db: with pin give pin_x and pin_y (database units, 1/100 in, integers)");
+  if (!byPin && (typeof a.x !== "number" || typeof a.y !== "number")) throw new Error("place_db: give x and y (inches), or pin with pin_x and pin_y (database units)");
+  if (a.ref !== undefined && !/^[A-Za-z_][A-Za-z0-9_()+.-]*$/.test(a.ref)) throw new Error(`place_db: reference '${a.ref}' may use letters, digits and _ ( ) + . - only`);
+  const page = a.page || "";
+  let res;
+  try {
+    res = byPin
+      ? await capture("run", [page, "eco.place_pin", pn, String(a.pin), a.pin_x, a.pin_y, rot, a.ref || "", mirrorArg(a.mirror)])
+      : await capture("run", [page, "eco.place_db", pn, a.x, a.y, rot, "-", a.ref || "", mirrorArg(a.mirror)]);
+  } catch (e) { throw olderEngineHint(e, "placing by pin"); }
+  const m = /^OK (\S+) \(/.exec(res || "");
+  if (a.value !== undefined && a.value !== "" && m) {
+    // e.g. NL/0: the Value, and for a not-fitted part the NL colour, as the design marks them
+    const r1 = await capture("run", ["", "part.set_prop", m[1], "Value", String(a.value)]);
+    res += `; ${String(r1).split("\n").slice(1, 2).join("").trim() || "Value set"}`;
+    if (/^NL(\/|$)/i.test(String(a.value))) {
+      const r2 = await capture("run", ["", "fix.nl_color", "apply", m[1], "nl"]);
+      res += `; ${String(r2).split("\n")[0]}`;
+    }
+  }
+  return res;
+}
 
 // ops that exist only inside a batch (no tool of their own)
 const INTERNAL_OPS = {
+  place_db: {
+    inputSchema: { required: ["part_number"] },
+    run: placeDb,
+  },
+  move_part: {
+    inputSchema: { required: ["ref", "dx", "dy"] },
+    run: async (a) => {
+      for (const k of ["dx", "dy"]) if (!Number.isInteger(a[k]) || a[k] % 10) throw new Error(`move_part: ${k} is database units on the 0.1 in grid (a multiple of 10)`);
+      try { return await capture("run", [a.page || "", "eco.move_part", a.ref, a.dx, a.dy]); } catch (e) { throw olderEngineHint(e, "move_part (0.7.27)"); }
+    },
+  },
   add_decap_row: {
     inputSchema: { required: ["ref", "pin", "part_numbers", "ground"] },
     run: async (a) => capture("add_decap_row", [a.ref, a.pin, a.ground, a.page || "", ...a.part_numbers]),
@@ -263,6 +321,8 @@ function expectationOf(op, result) {
     case "add_decap": e.newRef = m && m[1]; e.signal = [op.ref, op.pin]; e.other = op.ground; break;
     case "add_series": e.newRef = m && m[1]; e.signal = [op.ref, op.pin]; e.other = op.new_net; break;
     case "place_part": try { e.newRef = JSON.parse(result).ref; } catch { /* reported below */ } break;
+    case "place_db": { const r = /^OK (\S+) \(/.exec(result || ""); e.newRef = r && r[1]; break; }
+    case "move_part": e.moves = op.ref; break;
     case "remove_part": {
       const row = /^removed row (.+?) and /.exec(result || "");
       if (row) return row[1].split(" ").map((r) => ({ op: op.op, newRef: null, signal: null, other: null, removes: r, touches: [] }));
@@ -287,6 +347,7 @@ function verifyBatch(before, after, exps) {
   const d = D.diffData(before, after);
   const newRefs = new Set(exps.map((e) => e.newRef).filter(Boolean));
   const removes = new Set(exps.map((e) => e.removes).filter(Boolean));
+  const moves = new Set(exps.map((e) => e.moves).filter(Boolean));
   // nets an op deliberately connects: the pins that were on them before the
   // batch may change net (merged into or renamed after the net they joined)
   const netsBefore = new Set();
@@ -294,15 +355,20 @@ function verifyBatch(before, after, exps) {
     const nb = pinNet(before, ref, pin);
     if (nb) netsBefore.add(nb);
   }
+  // a moved part keeps its nets, but rerouted nets may get a new automatic name
+  for (const r of moves) {
+    const p = before.parts.get(r);
+    if (p) for (const q of p.pins.values()) if (q.net) netsBefore.add(q.net);
+  }
   for (const e of exps) {
-    if (["add_pullup", "add_pulldown", "add_decap", "add_series", "add_decap_row", "place_part"].includes(e.op) && !e.newRef) {
+    if (["add_pullup", "add_pulldown", "add_decap", "add_series", "add_decap_row", "place_part", "place_db"].includes(e.op) && !e.newRef) {
       problems.push(`${e.op}: could not tell which reference it placed`);
     }
   }
   for (const p of d.added) if (!newRefs.has(p.ref)) problems.push(`unexpected new part ${p.ref}`);
   for (const r of newRefs) if (!after.parts.has(r)) problems.push(`${r} was reported placed but is not in the design`);
   for (const p of d.removed) if (!removes.has(p.ref)) problems.push(`part ${p.ref} disappeared without a remove_part`);
-  for (const r of removes) if (after.parts.has(r)) problems.push(`${r} is still in the design after remove_part`);
+  for (const r of removes) if (after.parts.has(r) && !newRefs.has(r)) problems.push(`${r} is still in the design after remove_part`);
   for (const r of removes) if (!before.parts.has(r)) problems.push(`${r} was not in the design before the batch`);
   for (const e of exps) {
     if (!e.signal || !e.newRef || !after.parts.has(e.newRef)) continue;
@@ -317,7 +383,7 @@ function verifyBatch(before, after, exps) {
   // the engineer's layout stays as it was: no existing part moved
   for (const p of before.parts.values()) {
     const q = after.parts.get(p.ref);
-    if (!q || removes.has(p.ref)) continue;
+    if (!q || removes.has(p.ref) || moves.has(p.ref)) continue;
     const a1 = p.sections.map((x) => `${x.page}@${x.x},${x.y}`).sort().join(" ");
     const a2 = q.sections.map((x) => `${x.page}@${x.x},${x.y}`).sort().join(" ");
     if (a1 !== a2) problems.push(`existing part ${p.ref} moved: ${a1} → ${a2}`);
@@ -329,7 +395,7 @@ function verifyBatch(before, after, exps) {
     if (num) touched.add(`${ref}.${num}`);
   }
   for (const c of d.pinChanges) {
-    if (newRefs.has(c.ref)) continue;
+    if (newRefs.has(c.ref) || moves.has(c.ref)) continue;
     if (touched.has(`${c.ref}.${c.num}`)) continue;
     const ob = before.pins.get(`${c.ref}.${c.num}`);
     if (ob && ob.net && netsBefore.has(ob.net)) continue;
@@ -442,7 +508,7 @@ async function applyBatch(a) {
         }
         if (/^nothing to remove/.test(res)) throw new Error(res);
         exps.push(...expectationOf(op, res));
-        log.push(`${i + 1}. ${op.op} ${op.ref || op.ref1 || (op.pins || []).join(",") || op.part || ""}: ${String(res).split("\n")[0].slice(0, 160)}`);
+        log.push(`${i + 1}. ${op.op} ${op.ref || op.ref1 || (op.pins || []).join(",") || op.part || op.part_number || ""}: ${String(res).split("\n")[0].slice(0, op.op === "place_db" ? 600 : 160)}`);
       } catch (e) {
         failed = `op ${i + 1} (${op.op}) failed: ${e.message}`;
         log.push(`${i + 1}. ${op.op}: FAILED ${e.message}`);
@@ -1657,7 +1723,7 @@ const TOOLS = [
   },
   {
     name: "apply_batch",
-    description: "Make several edits as one transaction. Each op is {op: <tool name>, ...that tool's arguments}; allowed ops: add_pullup, add_pulldown, add_decap, add_series, place_part, connect_pin_to_net, route_wire, route_net, remove_part (each may name its own page). Before the first op the whole design is read and saved as snapshot batch-<time>. The ops run in order; afterwards the design is read again and verified: every part placed by an add_* op has one pin on the target pin's net and the other on the rail / ground / new net, nothing else was added or removed, and no existing pin changed net except on nets an op deliberately connects. If any op fails or the verification fails, everything the batch added is deleted on every page it touched and the result is checked against the pre-batch read (remove_part ops therefore run last by default, so a failure before them deletes nothing). save=true saves only when the batch was applied and verified.",
+    description: "Make several edits as one transaction. Each op is {op: <tool name>, ...that tool's arguments}; allowed ops: add_pullup, add_pulldown, add_decap, add_series, place_part, place_db, connect_pin_to_net, route_wire, route_net, remove_part, move_part (each may name its own page). move_part {op:'move_part', ref, dx, dy} moves a part by dx,dy database units with its own wiring and reroutes pins on shared nets (engine 0.7.27; see run_engine eco.move_part); prefer it to remove_part + place_db when only the position changes, because a removed part cannot be put back by the rollback. place_db places an approved database part (a whole page of parts in one call): {op:'place_db', part_number, ref?, rotation?, mirror? (true = top-bottom, 'h' = left-right, engine 0.7.28), value?} with either x, y in inches (the placement point, as run_engine eco.place_db) or pin, pin_x, pin_y (that pin lands on pin_x,pin_y in database units, so no offsets need working out; needs engine 0.7.25); value writes the Value afterwards (e.g. 'NL/0', which also gets the NL colour). Its result lists the box and every pin position. Before the first op the whole design is read and saved as snapshot batch-<time>. The ops run in order; afterwards the design is read again and verified: every part placed by an add_* op has one pin on the target pin's net and the other on the rail / ground / new net, nothing else was added or removed, and no existing pin changed net except on nets an op deliberately connects. If any op fails or the verification fails, everything the batch added is deleted on every page it touched and the result is checked against the pre-batch read (remove_part ops therefore run last by default, so a failure before them deletes nothing). save=true saves only when the batch was applied and verified.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1756,6 +1822,33 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { name: { type: "string", description: "Letters, digits, _ and - only" } }, required: ["name"], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false },
     run: async (a) => capture("new_design", [a.name]),
+  },
+  {
+    name: "open_design",
+    description: "Open a project (.opj) or design (.DSN) that is on disk in Capture and make one of its pages active, so the other tools have a design to work on without anyone clicking in Capture. path is the full path on the computer Capture runs on. A .DSN is opened through the .opj of the same name next to it when there is one. page picks the page to show (default the first). Opening changes nothing in the design; which designs may be edited is still decided by the engine (status write_allow), others can be read and checked. When the design is already the active one only the page is changed. When it is open in this Capture but another window is active, the engine cannot switch windows: the answer says so, and someone has to click one of its page tabs in Capture. Refused when a lock file (<design>.DSNlck) exists although the design is not open in this Capture (another Capture has it open, and opening would stop on a dialog box); force=true opens anyway, for a lock file left behind by a crash. Needs engine 0.7.25.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Full path of the .opj or .DSN, e.g. C:\\designs\\MyBoard.opj" },
+        page: { type: "string", description: "Page to make active (default: the first page)" },
+        force: { type: "boolean", description: "Open although a lock file exists (only for a lock file left behind by a crash)" },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    run: async (a) => {
+      if (!/\.(opj|dsn)$/i.test(String(a.path || "").trim())) throw new Error("path must end in .opj or .DSN");
+      try { return await capture("open_design", [String(a.path).trim(), a.page || "", a.force ? 1 : 0]); }
+      catch (e) { throw olderEngineHint(e, "open_design"); }
+    },
+  },
+  {
+    name: "engine_reload",
+    description: "Load the engine's own Tcl files again inside Capture, from the engine folder, after they were updated (a new CaptureMate_Full copied over it), so Capture need not be restarted. The listener, the designs open and the write permission stay as they are; nothing in a design is touched. Reports the number of server tools and run_engine commands afterwards. Needs engine 0.7.25 to be loaded already (the first time: restart Capture, or type 'source {<engine folder>/server.tcl}' in its Command Window).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    run: async () => { try { return await capture("reload"); } catch (e) { throw olderEngineHint(e, "engine_reload"); } },
   },
   {
     name: "check_page_numbers",
@@ -1966,11 +2059,11 @@ const TOOLS = [
   },
   {
     name: "run_engine",
-    description: "Run one of the engine's own helper commands in Capture (a fixed list; no arbitrary Tcl). Edit commands work only on designs the engine may edit, verify their result and remove what they drew on failure; nothing is saved. Take a snapshot first and check with diff_design. Coordinates are database units (1/100 in) unless noted. Commands: eco.nc REF PIN set|clear (no-connect marker); eco.offpage REF PIN NET ?LEN? ?in|out|bi|auto? (off-page on the pin's horizontal stub or a new one, symbol and direction as the design draws them, net name on that wire removed); eco.rename_rail X Y NEWNAME (replace the power symbol at X,Y); eco.replace 'REF REF ...' PARTNUMBER (write another approved part number, keeps NL); eco.place_db PARTNUMBER X_IN Y_IN ?ROT? ?LIB|-? ?REF? ?MIRROR? (place an approved part, inches, with the given reference; refused before anything is drawn when the library file or symbol is missing, the part would leave the page, or Capture does not turn it); eco.join_wire REF PIN ?MAXLEN? (straight stub from an unwired pin onto the first wire it meets, T junction: the pin joins that wire's net); eco.label REF PIN NET (write NET on a wire of the automatically named net a wired pin is on); wire.delete X Y (delete the one wire through X,Y); page.size (page extent: nothing may be drawn outside it); lib.check PARTNUMBER (library file, symbol, whether place_db can place it); eco.strip_tp REF ?1|0? (remove a test point and its wire, mark the pin NC); eco.swap2 REF PARTNUMBER ?REFPREFIX? (swap a 2-pin part for one of another size in place); eco.rename_offpage X Y NEWNAME; eco.strip_offpage X Y (remove an off-page and its dead-end wire); eco.branch_offpage X Y EX EY NAME; eco.note WHERE TEXT ?auto|block|lines? (write a note on the page: WHERE is a reference on the page, the note then goes to the nearest free place to that part, or 'X,Y' for its top-left corner; lines in TEXT separated by a newline; the note is read back and its real box checked against everything on the page); eco.note_del X Y FIRSTLINE (remove the note whose top-left corner is X,Y and whose text starts with FIRSTLINE); page.note_ids (notes with object ids and boxes); wire.draw X1 Y1 X2 Y2 ?join? (one straight wire between two grid points; refused when it leaves the page or runs along a wire; taken off again when it joins two named nets, also nets with no pin on this page, unless join is given); eco.alias X Y NAME (net name on the horizontal wire through X,Y, text starts at X; refused on a wire that carries another name); eco.alias_del X Y ?NAME? (remove a net name from the wire through X,Y); eco.rename_alias X Y OLD NEW (rename the net name OLD on the wire through X,Y: deleted and written again so the nets are worked out afresh; one wire only, a whole net is net_rename); eco.gnd X Y ?NAME? ?join? (ground symbol pointing down with its connection point at X,Y, copied from the page's own); eco.power X Y NAME ?CELL? ?join? (power symbol pointing up at X,Y: a copy of the page's own symbol of that rail, else of one from another page of the design, same drawing, colour and text style; a rail the design does not have gets capsym VCC_CIRCLE in Capture's default text style, and the result says so; CELL forces a capsym symbol); sym.delete X Y (delete the power or ground symbol whose connection point is X,Y); eco.rename_rails OLD NEW ?report|apply? ?CELL? (every power symbol called OLD on the page is replaced by a renamed copy of itself called NEW, same drawing, colour, text style, point and rotation; with CELL by capsym CELL in Capture's default text style; the pins move to NEW on purpose and are listed); eco.nc_flag REF 'PIN PIN ...' (no-connect flag in the database for pins a marker cannot be placed on, e.g. zero-length pins of mounting holes); page.offpage_style ?report|apply? (off-page connectors of the page drawn with other symbols get the design's own: -L in, -R out, BI-DIRECTIONAL two-way, same name, point and side); page.power_style ?report|apply? ?'FROM FROM'|*? ?CELL? (without FROM: lists the symbol cells the supply symbols of the page and of the whole design are drawn with, changes nothing; with FROM: the supply symbols of the page drawn with those cells, or * for all that are not CELL, are replaced, same name, point and rotation, by a copy of a symbol of that rail from another page of the design (same colour and text style as the rest of the design), and only for a rail found nowhere else by capsym CELL, default VCC_CIRCLE, in Capture's default text style, which the result lists. A cell name says which library a symbol came from, not what it looks like, so let the user pick FROM); fix.voltage ?report|apply? ?NET=VALUE ...? (whole design: wires that carry a Voltage property on a rail whose name states another voltage, e.g. +V3.3_DUAL with 1.05, get the value of the name; a bare +V3_ name is never guessed, give NET=VALUE); fix.nl_color ?report|apply? ?design|page|'REF REF ...'? ?both|nl|fitted? (not-fitted parts, Value NL/..., drawn in the default colour become the NL colour and fitted parts still in the NL colour go back to default; other colours are left alone; nl / fitted does only one of the two directions); part.color 'REF REF ...' COLOUR ?report|apply? (symbol and Value colour index of the listed parts); part.props 'REF REF ...' (every property of up to 10 parts, read only); part.set_prop REF NAME VALUE (write one property the part already has, e.g. Value or Part_Number of a BOM-only item; read back). The commands with ?report|apply? only list what they would change unless apply is given: run report first and show the user. fix.voltage, fix.nl_color, part.color, part.props and part.set_prop work on the whole design and need no page; style.describe; style.forget (re-learn the open design); style.pull_columns RAIL; style.offpage_dir NET ?DIR?; page.notes (notes written on the page with their boxes); pin.info REF PIN (position, direction, net, wires).",
+    description: "Run one of the engine's own helper commands in Capture (a fixed list; no arbitrary Tcl). Edit commands work only on designs the engine may edit, verify their result and remove what they drew on failure; nothing is saved. Take a snapshot first and check with diff_design. Coordinates are database units (1/100 in) unless noted. Commands: lib.export_cache DSN ?LIBNAME? (another open design's cache exported to <engine>/libs/LIBNAME, all its packages, plus every part number's symbol and properties: place_db, lib.pins and lib.check_list then place part numbers the CIS does not have or whose CIS library is missing, without making that design active); bom.load CSV (ref,value,part_number columns: place_db then writes the BOM's Value for that reference); eco.offpage_free X Y NAME ?DIR? ?left|right? (an off-page with NAME written on a short wire of its own, away from any pin: lists of off-pages for nets named elsewhere on the page); page.titleblock_delete X Y (delete the title block at X,Y); lib.pins rotations may be written 0h / 1v ... (mirrored left-right / top-bottom); page.text_overlaps ?LIMIT? (texts drawn on something, read only: part reference / value / shown properties, net names and power / ground / off-page symbols with their names, each as a box; reports text on text of another owner, text on another part's body, a wire through a text; overlap_check does not look at texts; engine 0.7.30 also reports a wire through a power / ground / off-page symbol, or a symbol bar lying on a wire, as 'wire through a symbol'); page.fix_texts ?report|apply? (moves the texts of parts whose texts hit something to a free place right of / left of / above / below the body, and net names along their own wire; report first); lib.check_list 'PN PN ...' (whether many part numbers can be placed: NOT_APPROVED, LIB_MISSING, NO_SYMBOL, one line each); parts.copy PAGE 'REF REF ...' (on another open design made active by clicking its tab: copy those parts only, symbol and all properties, no wires; for parts whose library is missing or whose part number is not approved); parts.paste '{REF PIN X Y} ...' (paste them on the active page of the design being drawn, pin PIN of REF on X,Y, PIN - = the part's location; lists every pasted part with its pins); eco.net_rail REF PIN NAME (a power / ground symbol on the net REF.PIN is already wired to: short leg up / down from the free point of its wires nearest the pin); part.swap_refs REF REF (swap the references of two parts with the same part number and value); Commands: page.rail_legs ?report|apply? (engine 0.7.28: power / ground symbols sitting on the end of a horizontal wire, whose bar or arrow lies on the wire, are moved down (ground) / up (power) by 0.2 in, 0.3 or 0.4 when that is taken, and joined with a short vertical wire; connect_pin_to_net now draws sideways pins this way itself; report first); page.titleblock (title blocks of the active page: cell, library, place, texts; read only, any open design); page.titleblock_copy (copy the title block of the active page, e.g. a page of a company design made active by clicking its tab; nothing changes); page.titleblock_set ?all|'PAGE PAGE'? ?keep|copy|blank? ?keep|copy|A|B|C|D|E? (replace the title block of those pages of the active design by the copied one: texts keep = the page's own texts where the field exists, page numbers kept; size keep = the page keeps its size and the block its distance from the lower right corner, copy = the source page's size, a letter = that ANSI size); page.titleblock_text FIELD VALUE ?all|'PAGE PAGE'? (write one text of the title block, e.g. RevCode, on those pages of the active design; the field must exist); eco.move_part REF DX DY (engine 0.7.27: move a part by DX,DY database units, multiples of 10; its own wiring (stubs, power/ground symbols, off-pages and net names that reach no other pin) moves with it, a pin on a net shared with other parts is routed again to that net; refused before anything changes when the new place is on another part or its wiring would touch other wiring; connections checked afterwards; the page is shown again so Capture redraws it); eco.nc REF PIN set|clear (no-connect marker); eco.offpage REF PIN NET ?LEN? ?in|out|bi|auto? ?label? (off-page on the pin's horizontal stub or a new one, symbol and direction as the design draws them, net name on that wire removed; a new stub may cross other wires at right angles, they do not join; label (engine 0.7.26) writes NET on the stub as well, when it fits; give LEN as '' to keep the default length); eco.rename_rail X Y NEWNAME (replace the power symbol at X,Y); eco.replace 'REF REF ...' PARTNUMBER (write another approved part number, keeps NL); eco.place_db PARTNUMBER X_IN Y_IN ?ROT? ?LIB|-? ?REF? ?MIRROR? (place an approved part, inches, with the given reference; refused before anything is drawn when the library file or symbol is missing, the part would leave the page, or Capture does not turn it); eco.join_wire REF PIN ?MAXLEN? (straight stub from an unwired pin onto the first wire it meets, T junction: the pin joins that wire's net); eco.label REF PIN NET (write NET on a wire of the automatically named net a wired pin is on); wire.delete X Y (delete the one wire through X,Y); page.size (page extent: nothing may be drawn outside it); lib.check PARTNUMBER (library file, symbol, whether place_db can place it); eco.strip_tp REF ?1|0? (remove a test point and its wire, mark the pin NC); eco.swap2 REF PARTNUMBER ?REFPREFIX? (swap a 2-pin part for one of another size in place); eco.rename_offpage X Y NEWNAME; eco.strip_offpage X Y (remove an off-page and its dead-end wire); eco.branch_offpage X Y EX EY NAME ?auto|in|out|bi? ?label? (label, engine 0.7.26: NAME written on the new wire too, when it fits; one straight wire from the wire point X,Y to EX,EY with an off-page connector at its end; direction and symbol as eco.offpage, default auto; the pins of an automatically named net take the connector's name, any other pin changing net undoes it; the direction argument needs engine 0.7.25, older engines draw in at a right end and out at a left end); lib.pins PARTNUMBER ?'ROT ROT'? (where the body and every pin of a database part land relative to the placement point, per rotation, default '0 1': a trial placement on a free spot of the active page that is removed again; engine 0.7.25); eco.place_pin PARTNUMBER PIN X Y ?ROT? ?REF? ?MIRROR? (place an approved part so that pin PIN, number or name, lands on X,Y in database units; engine 0.7.25); eco.note WHERE TEXT ?auto|block|lines? (write a note on the page: WHERE is a reference on the page, the note then goes to the nearest free place to that part, or 'X,Y' for its top-left corner; lines in TEXT separated by a newline; the note is read back and its real box checked against everything on the page); eco.note_del X Y FIRSTLINE (remove the note whose top-left corner is X,Y and whose text starts with FIRSTLINE); page.note_ids (notes with object ids and boxes); wire.draw X1 Y1 X2 Y2 ?join? (one straight wire between two grid points; refused when it leaves the page or runs along a wire; taken off again when it joins two named nets, also nets with no pin on this page, unless join is given); eco.alias X Y NAME (net name on the horizontal wire through X,Y, text starts at X; refused on a wire that carries another name); eco.alias_del X Y ?NAME? (remove a net name from the wire through X,Y); eco.rename_alias X Y OLD NEW (rename the net name OLD on the wire through X,Y: deleted and written again so the nets are worked out afresh; one wire only, a whole net is net_rename); eco.gnd X Y ?NAME? ?join? (ground symbol pointing down with its connection point at X,Y, copied from the page's own); eco.power X Y NAME ?CELL? ?join? (power symbol pointing up at X,Y: a copy of the page's own symbol of that rail, else of one from another page of the design, same drawing, colour and text style; a rail the design does not have gets capsym VCC_CIRCLE in Capture's default text style, and the result says so; CELL forces a capsym symbol); sym.delete X Y (delete the power or ground symbol whose connection point is X,Y); eco.rename_rails OLD NEW ?report|apply? ?CELL? (every power symbol called OLD on the page is replaced by a renamed copy of itself called NEW, same drawing, colour, text style, point and rotation; with CELL by capsym CELL in Capture's default text style; the pins move to NEW on purpose and are listed); eco.nc_flag REF 'PIN PIN ...' (no-connect flag in the database for pins a marker cannot be placed on, e.g. zero-length pins of mounting holes); page.offpage_style ?report|apply? (off-page connectors of the page drawn with other symbols get the design's own: -L in, -R out, BI-DIRECTIONAL two-way, same name, point and side); page.power_style ?report|apply? ?'FROM FROM'|*? ?CELL? (without FROM: lists the symbol cells the supply symbols of the page and of the whole design are drawn with, changes nothing; with FROM: the supply symbols of the page drawn with those cells, or * for all that are not CELL, are replaced, same name, point and rotation, by a copy of a symbol of that rail from another page of the design (same colour and text style as the rest of the design), and only for a rail found nowhere else by capsym CELL, default VCC_CIRCLE, in Capture's default text style, which the result lists. A cell name says which library a symbol came from, not what it looks like, so let the user pick FROM); fix.voltage ?report|apply? ?NET=VALUE ...? (whole design: wires that carry a Voltage property on a rail whose name states another voltage, e.g. +V3.3_DUAL with 1.05, get the value of the name; a bare +V3_ name is never guessed, give NET=VALUE); fix.nl_color ?report|apply? ?design|page|'REF REF ...'? ?both|nl|fitted? (not-fitted parts, Value NL/..., drawn in the default colour become the NL colour and fitted parts still in the NL colour go back to default; other colours are left alone; nl / fitted does only one of the two directions); part.color 'REF REF ...' COLOUR ?report|apply? (symbol and Value colour index of the listed parts); part.props 'REF REF ...' (every property of up to 10 parts, read only); part.set_prop REF NAME VALUE (write one property the part already has, e.g. Value or Part_Number of a BOM-only item; read back). The commands with ?report|apply? only list what they would change unless apply is given: run report first and show the user. fix.voltage, fix.nl_color, part.color, part.props and part.set_prop work on the whole design and need no page; style.describe; style.forget (re-learn the open design); style.pull_columns RAIL; style.offpage_dir NET ?DIR?; page.notes (notes written on the page with their boxes); pin.info REF PIN (position, direction, net, wires). Engine 0.7.29-0.7.32 commands: wire.path 'X,Y X,Y ...; X,Y X,Y ...' ?join? (polylines of straight wires through the listed grid points, ';' between polylines; afterwards every pin whose end lies on a drawn wire must have a wire end on it, else everything drawn is removed again and the answer says NOT JOINED; a straight wire Capture cuts at the end of another wire still counts as drawn); eco.cap_row 'REF REF ...' X Y RAIL ?GND? ?PITCH? ?DROP? (a row of 2-pin parts from the loaded BOM, pin 1 of the first on X,Y, PITCH apart (default 100): pin 1 on a wire with a RAIL power symbol on a short leg, pin 2 on a wire DROP (default 20) below the lowest pin 2 with a ground symbol; resistors and capacitors of different length may be mixed; one part gets its symbols directly); page.clear PAGENAME (delete every part, wire, power / ground symbol, net name and off-page of the page, title block kept; give the page name to confirm); page.clear_wires PAGENAME (only the wires); page.rename OLD NEW (rename a page, nothing else changes; use instead of delete_page while other designs have windows open); page.clone SRC 'OLD=NEW[:PARTNUMBER] ...' ?'NAME=NEWNAME ...'|-? ?DX? ?DY? (copy the drawing of page SRC of this design onto the active page under new references: parts with rotation, mirror and text places, wires, power / ground symbols, off-pages and net names, moved by DX,DY; part numbers from the loaded BOM unless given; the nets of the new parts must split exactly as on SRC, names through the name map, else everything is removed again; a renamed net name that no longer fits is left out and listed (write it with eco.label); no-connect markers are not copied); page.clone_region SRC 'X1,Y1,X2,Y2' 'OLD=NEW ...' ?'NAME=NEWNAME ...'? ?DX? ?DY? (as page.clone for what lies inside the box only: parts wholly inside, wires with both ends inside, symbols, off-pages and net names whose point is inside; SRC may be the active page itself, e.g. one phase of a multiphase regulator copied to the next; a net name or off-page name of the box that is not in the name map and would join existing pins is refused: write NAME=NAME for a net shared on purpose; refused too when nets that were apart are joined afterwards); page.hide_empty ?report|apply? ?page|'REF REF ...'? (hide shown properties without a value, drawn by Capture as '<Name>'; place_db does it itself); page.dedupe_symbols ?report|apply? (power / ground symbols of the same name stacked on one point); part.texts_at REF X Y (stack the shown texts of a part from X,Y, 10 apart); sys.expect_design ?PATH|off? (with a path set, every edit is refused with WRONG DESIGN while another design is active, e.g. when the user switches designs in Capture; no argument shows the setting). Developer diagnostics, read only unless noted: sys.text_probe REF and sys.sym_probe X Y ?R? (raw text / symbol geometry), sys.cmds PATTERN (Tcl and Dbo commands that exist), sys.win_probe, sys.win_activate TEXT (makes the Capture window whose title holds TEXT active), sys.grep_capture WORD and sys.read_capture NAME ?FROM? ?TO? (lines of Capture's own Tcl scripts).",
     inputSchema: {
       type: "object",
       properties: {
-        command: { type: "string", enum: ["eco.nc", "eco.offpage", "eco.rename_rail", "eco.replace", "eco.place_db", "eco.strip_tp", "eco.swap2", "eco.rename_offpage", "eco.strip_offpage", "eco.branch_offpage", "eco.note", "eco.note_del", "page.note_ids", "style.describe", "style.forget", "style.pull_columns", "style.offpage_dir", "page.notes", "pin.info", "eco.join_wire", "eco.label", "wire.delete", "page.size", "lib.check", "wire.draw", "eco.alias", "eco.alias_del", "eco.rename_alias", "eco.gnd", "eco.power", "sym.delete", "eco.rename_rails", "eco.nc_flag", "page.offpage_style", "page.power_style", "fix.voltage", "fix.nl_color", "part.color", "part.props", "part.set_prop"] },
+        command: { type: "string", enum: ["eco.nc", "eco.offpage", "eco.rename_rail", "eco.replace", "eco.place_db", "eco.strip_tp", "eco.swap2", "eco.rename_offpage", "eco.strip_offpage", "eco.branch_offpage", "eco.note", "eco.note_del", "page.note_ids", "style.describe", "style.forget", "style.pull_columns", "style.offpage_dir", "page.notes", "pin.info", "eco.join_wire", "eco.label", "wire.delete", "page.size", "lib.check", "wire.draw", "eco.alias", "eco.alias_del", "eco.rename_alias", "eco.gnd", "eco.power", "sym.delete", "eco.rename_rails", "eco.nc_flag", "page.offpage_style", "page.power_style", "fix.voltage", "fix.nl_color", "part.color", "part.props", "part.set_prop", "lib.pins", "eco.place_pin", "eco.move_part", "page.rail_legs", "page.titleblock", "page.titleblock_copy", "page.titleblock_set", "page.titleblock_text", "lib.check_list", "parts.copy", "parts.paste", "eco.net_rail", "part.swap_refs", "page.text_overlaps", "page.fix_texts", "lib.export_cache", "eco.offpage_free", "page.titleblock_delete", "bom.load", "eco.cap_row", "wire.path", "page.clear", "page.clear_wires", "page.rename", "page.clone", "page.clone_region", "page.hide_empty", "page.dedupe_symbols", "part.texts_at", "sys.expect_design", "sys.text_probe", "sys.sym_probe", "sys.cmds", "sys.win_probe", "sys.win_activate", "sys.grep_capture", "sys.read_capture"] },
         args: { type: "array", items: { type: "string" }, description: "Arguments in order, as strings" },
         ...pageProp,
       },
@@ -1981,7 +2074,12 @@ const TOOLS = [
     run: async (a) => {
       const go = () => capture("run", [a.page || "", a.command, ...(a.args || []).map(String)]);
       // these two copy a symbol through the clipboard; a paste that gives nothing is tried again
-      return ["eco.gnd", "eco.power"].includes(a.command) ? AFT.pasteRetry(go) : go();
+      if (["eco.gnd", "eco.power"].includes(a.command)) return AFT.pasteRetry(go);
+      try { return await go(); } catch (e) {
+        // an engine before 0.7.25 takes five arguments for eco.branch_offpage
+        if (a.command === "eco.branch_offpage" && /takes 5 to 5 arguments/.test(String(e.message))) throw new Error(`${e.message} -- the direction argument needs engine 0.7.25 (the engine files in Capture are older); without it this engine draws 'in' at a right end and 'out' at a left end`);
+        throw olderEngineHint(e, a.command);
+      }
     },
   },
   {
@@ -2222,7 +2320,7 @@ async function handle(msg) {
           protocolVersion: KNOWN_VERSIONS.includes(want) ? want : KNOWN_VERSIONS[0],
           capabilities: { tools: {} },
           serverInfo: SERVER_INFO,
-          instructions: PACK ? PACK.instr : "Tools for editing OrCAD Capture schematics through the layout engine running inside Capture. Call status first. For questions about the whole design use design_summary, find_net, find_part, net_loads, check_offpage, check_nets, check_shorts, erc_check and net_check instead of reading pages one by one. After the user changed the design and wants it checked again, call recheck: it gives the change list since the last recheck and the new / gone findings of every check in one go. pwr_sequence works out the power-up order (what makes each rail, which power-good each enable waits for) and draws it. level_check finds voltage-level and power-domain crossing problems (pull-ups above what a pin tolerates, different I/O voltages wired together, powered parts wired to unpowered ones in ErP / S5 / S3). erc_check finds BOM-aware electrical mistakes (parts shorted or half-connected, rails joined by 0 ohm options, power-good → enable dead-locks, NL parts that must stay NL) and can try a stuffing combination with fit / nl before anything is changed. Pages: insert_page, delete_page, renumber_pages, check_page_numbers. Rename nets with net_rename (preview first, then apply=true). Export GPIO tables and connector lists to Excel with pin_list (pin_list_parts lists the chips and connectors). Capacitors that are not X7R: cap_check, then cap_replace with the user's choices (it keeps NL markings; cap_set_nl adds or removes them). For several edits use apply_batch: it snapshots, runs them as one transaction, verifies the result and rolls everything back on failure. Otherwise take a snapshot before a batch of edits and check the result with diff_design. Find parts with query_parts_db, then place them with the add_* tools. Export the design to PDF with export_pdf: it runs in the background (Capture is busy meanwhile, 15-20 min with bookmarks), follow it with export_pdf_status. To look at part of a page use read_page with region=[x1,y1,x2,y2] instead of the whole page in full. netlist_query looks parts and nets up in the Allegro netlist without Capture. Before exporting the netlist / BOM run prenetlist_check (part numbers, CIS values and footprints, BOM vs design, stale netlist / BOM). diffpair_check checks differential pairs (crossed polarity, asymmetric parts, missing AC caps on TX lanes). rating_check checks capacitor and ESD/TVS voltage ratings against the rails; overlap_check finds symbols and parts drawn on top of each other; pin_rules_check checks IC pins (straps, setting resistors, supplies, absolute maximum) against datasheet rule files and reports the settings it reads; selftest runs everything for real on a *_selftest copy of a design. Every drawing tool and apply_batch take dry_run=true: it draws, reports exactly what was drawn with warnings (part near the page edge, ground not pointing down, power not pointing up) and rolls it all back — use it when placement matters to the user. offpage_to_alias turns an off-page connector into a net name and reconnects the pins. Notes on a page: place_note, list_notes, delete_note. Parts placed by the add_* tools follow the house drawing style (page reference prefix, text positions, 0.1 in power/ground stubs, horizontal series resistors, decap rows at 0.6 in pitch); style_check reports where a design departs from them.",
+          instructions: PACK ? PACK.instr : "Tools for editing OrCAD Capture schematics through the layout engine running inside Capture. Call status first; when no design is open, or another one is needed, open_design opens a project or design by its path. For questions about the whole design use design_summary, find_net, find_part, net_loads, check_offpage, check_nets, check_shorts, erc_check and net_check instead of reading pages one by one. After the user changed the design and wants it checked again, call recheck: it gives the change list since the last recheck and the new / gone findings of every check in one go. pwr_sequence works out the power-up order (what makes each rail, which power-good each enable waits for) and draws it. level_check finds voltage-level and power-domain crossing problems (pull-ups above what a pin tolerates, different I/O voltages wired together, powered parts wired to unpowered ones in ErP / S5 / S3). erc_check finds BOM-aware electrical mistakes (parts shorted or half-connected, rails joined by 0 ohm options, power-good → enable dead-locks, NL parts that must stay NL) and can try a stuffing combination with fit / nl before anything is changed. Pages: insert_page, delete_page, renumber_pages, check_page_numbers. Rename nets with net_rename (preview first, then apply=true). Export GPIO tables and connector lists to Excel with pin_list (pin_list_parts lists the chips and connectors). Capacitors that are not X7R: cap_check, then cap_replace with the user's choices (it keeps NL markings; cap_set_nl adds or removes them). For several edits use apply_batch: it snapshots, runs them as one transaction, verifies the result and rolls everything back on failure. Otherwise take a snapshot before a batch of edits and check the result with diff_design. Find parts with query_parts_db, then place them with the add_* tools; a page drawn from scratch places all its parts with one apply_batch of place_db ops (by placement point, or by a pin so no offsets need working out) and run_engine lib.pins shows a symbol's pin positions beforehand. Export the design to PDF with export_pdf: it runs in the background (Capture is busy meanwhile, 15-20 min with bookmarks), follow it with export_pdf_status. To look at part of a page use read_page with region=[x1,y1,x2,y2] instead of the whole page in full. netlist_query looks parts and nets up in the Allegro netlist without Capture. Before exporting the netlist / BOM run prenetlist_check (part numbers, CIS values and footprints, BOM vs design, stale netlist / BOM). diffpair_check checks differential pairs (crossed polarity, asymmetric parts, missing AC caps on TX lanes). rating_check checks capacitor and ESD/TVS voltage ratings against the rails; overlap_check finds symbols and parts drawn on top of each other; pin_rules_check checks IC pins (straps, setting resistors, supplies, absolute maximum) against datasheet rule files and reports the settings it reads; selftest runs everything for real on a *_selftest copy of a design. Every drawing tool and apply_batch take dry_run=true: it draws, reports exactly what was drawn with warnings (part near the page edge, ground not pointing down, power not pointing up) and rolls it all back — use it when placement matters to the user. offpage_to_alias turns an off-page connector into a net name and reconnects the pins. Notes on a page: place_note, list_notes, delete_note. Parts placed by the add_* tools follow the house drawing style (page reference prefix, text positions, 0.1 in power/ground stubs, horizontal series resistors, decap rows at 0.6 in pitch); style_check reports where a design departs from them.",
         },
       });
     }

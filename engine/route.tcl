@@ -259,7 +259,8 @@ proc ::orcadai::astar {x1 y1 x2 y2 sx sy sdx sdy goal} {
             }
             if {$gkind eq "wire" && [info exists tgt($nx,$ny)]} {
                 set o $tgt($nx,$ny)
-                if {($o eq "h" && $dx == 0) || ($o eq "v" && $dy == 0)} {
+                # e: an end or corner of the net's wires, joined from any free side (0.7.26)
+                if {$o eq "e" || ($o eq "h" && $dx == 0) || ($o eq "v" && $dy == 0)} {
                     set parent($nx,$ny,$nd) $state
                     set found "$nx,$ny,$nd"
                     break
@@ -417,8 +418,20 @@ proc ::orcadai::route_to_net {ref pin segs} {
             for {set y [expr {min($sy1,$sy2) + $G}]} {$y < max($sy1,$sy2)} {incr y $G} { lappend targets [list "$sx1,$y" v] }
         }
     }
-    if {[llength $targets] == 0} { error "no wire point to join for $ref.$pin" }
     set pins [all_pins $page $st]
+    # 0.7.26: the ends and corners of the net's wires are targets too, so a pin can
+    # join a corner or carry a wire on straight instead of coming back onto the
+    # middle of a segment from the far side (detours like up-over-down). Not a pin
+    # end (that pin's own stub), and not a point where three wires already meet.
+    set ends {}
+    foreach s $segs { lassign $s sx1 sy1 sx2 sy2; lappend ends "$sx1,$sy1" "$sx2,$sy2" }
+    foreach e [lsort -unique $ends] {
+        lassign [split $e ,] tx ty
+        if {[lsearch -exact -index 2 [lsearch -exact -inline -all -index 3 $pins $ty] $tx] >= 0} continue
+        if {[llength [::eco::wires_at $page $st $tx $ty]] >= 3} continue
+        lappend targets [list $e e]
+    }
+    if {[llength $targets] == 0} { error "no wire point to join for $ref.$pin" }
     set k [lindex [lsearch -exact -inline -index 2 -all [lsearch -exact -inline -index 3 -all $pins $ay] $ax] 0 0]
     # the net of the existing wires is the net of their first end
     lassign [lindex $segs 0] ex ey
@@ -447,6 +460,32 @@ proc ::orcadai::route_to_net {ref pin segs} {
 
 # Net name on the longest horizontal segment (or the longest one), written along it.
 proc ::orcadai::label_net {segs name} {
+    # 0.7.28: the first place on a horizontal wire of the net where the name
+    # is clear of other texts, part bodies and wires
+    if {[info commands ::mate::text_items] ne ""} {
+        set page [GetActivePage]
+        set st [DboState]
+        set items [::mate::text_items $page $st]
+        set bodies {}
+        set it [$page NewPartInstsIter $st]
+        set inst [$it NextPartInst $st]
+        while {$inst != "NULL"} { lappend bodies [concat [bbox_of $inst $st] [cstr $inst GetReference]]; set inst [$it NextPartInst $st] }
+        catch {delete_DboPagePartInstsIter $it}
+        set wires [::mate::page_wires $page $st]
+        set w [expr {7 * [string length $name] + 4}]
+        set hs {}
+        foreach s $segs { lassign $s ax ay bx by; if {$ay == $by} { lappend hs [list [expr {abs($bx - $ax)}] [expr {min($ax,$bx)}] [expr {max($ax,$bx)}] $ay] } }
+        foreach h [lsort -decreasing -integer -index 0 $hs] {
+            lassign $h l x1 x2 y
+            for {set x [expr {$x1 + 10}]} {$x + $w <= $x2} {incr x 10} {
+                if {![::mate::hit_any [expr {$x + 1}] [expr {$y - 11}] [expr {$x + $w - 1}] [expr {$y - 3}] $items $bodies $wires "" -1]} {
+                    PlaceNetAlias [uu $page $x] [uu $page $y] $name
+                    UnSelectAll
+                    return
+                }
+            }
+        }
+    }
     set best ""
     set bl -1
     foreach s $segs {
@@ -479,15 +518,25 @@ proc ::orcadai::label_net {segs name} {
 
 # Places any library part; rot = number of 90 degree turns, mirror = 1 to flip
 # top/bottom. Returns {ref {{number name hx hy} ...}}.
+proc ::orcadai::mirror_mode {m} {
+    set m [string tolower [string trim $m]]
+    if {$m in {"" 0 false no none}} { return "" }
+    if {$m in {1 true yes v}} { return "v" }
+    if {$m in {h hv vh}} { return $m }
+    error "mirror is 0, 1 / v (top-bottom), h (left-right) or hv, got '$m'"
+}
+
 proc ::orcadai::place_any {lib part x y {rot 0} {mirror 0} {ref ""}} {
     set st [DboState]
     set page [GetActivePage]
     guard $page
     set id [place_part $page $st $lib $part $x $y $rot]
-    if {$mirror} {
+    # 0.7.28: mirror 1 / v = top-bottom (as before), h = left-right, hv = both
+    set m [::orcadai::mirror_mode $mirror]
+    foreach c [split $m ""] {
         UnSelectAll
         SelectObjectById $id
-        MirrorVertical
+        if {$c eq "v"} { MirrorVertical } else { MirrorHorizontal }
         UnSelectAll
     }
     set inst [inst_by_id $page $st $id]
@@ -548,7 +597,11 @@ proc ::orcadai::connect_to_net_draw {ref n net kind} {
         }
         ground {
             if {[has_power_symbol $net]} { return [connect_pin_power $ref $n ground @copy "" $net 20] }
-            return [connect_pin_power $ref $n ground $capsym GND $net 20]
+            # 0.7.26: a ground other than GND (SIO_AGND, GND_AUDIO ...) gets a symbol of
+            # its own shape, so it does not look like GND on the page
+            set cell GND
+            if {[info commands ::mate::ground_cell] ne ""} { set cell [::mate::ground_cell $net] }
+            return [connect_pin_power $ref $n ground $capsym $cell $net 20]
         }
         default { error "kind must be alias, power or ground" }
     }

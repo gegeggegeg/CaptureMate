@@ -74,6 +74,14 @@ proc ::orcadai::pdf::count_pages {file} {
 proc ::orcadai::pdf_export {{out ""} {mode occurrence} {bookmarks 1} {force 0}} {
     package require capPdfUtil
     set dsn [::orcadai::srv::active_design_path]
+    # 0.7.26: Capture prints the design of the active Project Manager. When a page of
+    # another design is the active window, the PDF would carry the wrong design (seen
+    # 2026-11-30: a file named after one design held another). Refuse then.
+    set pgd ""
+    catch { set p [GetActivePage]; if {$p ne "" && $p ne "NULL"} { set pgd [::orcadai::design_path $p] } }
+    if {$pgd ne "" && ![string equal -nocase [file normalize $pgd] [file normalize $dsn]]} {
+        error "WRONG DESIGN: the active page belongs to $pgd, but the active Project Manager is $dsn, and Capture prints the design of the Project Manager. Click the tab of [file tail $pgd] at the bottom of the Project Manager (or close the other project), then export again. Nothing was printed."
+    }
     set mode [string tolower $mode]
     if {$mode ni {occurrence occ instance inst}} { error "mode must be occurrence or instance" }
     set inst [expr {$mode in {instance inst} ? 1 : 0}]
@@ -113,6 +121,18 @@ proc ::orcadai::pdf_export {{out ""} {mode occurrence} {bookmarks 1} {force 0}} 
     SetOptionString capPDFCreateNetAndBookmark $bm
     SetOptionString capPDFPaperSize 0
 
+    # 0.7.26: Capture prints what is selected in the Project Manager; with nothing
+    # selected it prints nothing ("no PDF written"). Select the schematic folder of
+    # the active page (SelectPMItem finds folders by name, not the .dsn item).
+    # Works when this design's Project Manager is the active one.
+    set selnote ""
+    if {[catch {
+        set sch [::orcadai::cstr [[GetActivePage] GetOwner] GetName]
+        SelectPMItem $sch
+        if {[GetSelectedPMItems] eq ""} { error "nothing selected" }
+    } e]} {
+        set selnote " The schematic folder could not be selected automatically ($e): click this design's tab at the bottom of the Project Manager, then click its .dsn, and export again."
+    }
     set t0 [clock seconds]
     set rc [catch {::capPdfUtil::printPdfEx $tmp $tname 1 0} err]
     dict for {k v} $old { SetOptionString $k $v }
@@ -122,7 +142,7 @@ proc ::orcadai::pdf_export {{out ""} {mode occurrence} {bookmarks 1} {force 0}} 
     if {![file exists $tpdf] || [file size $tpdf] == 0 || [file mtime $tpdf] < $t0 - 1} {
         set why ""
         catch { set f [open $tlog r]; set why [string trim [read $f]]; close $f }
-        error "PDF export failed: no PDF written[expr {$why ne "" ? "; converter said: [string range $why 0 600]" : ""}] (Capture session log has details)"
+        error "PDF export failed: no PDF written[expr {$why ne "" ? "; converter said: [string range $why 0 600]" : ""}] (Capture session log has details).$selnote"
     }
     set pages [pdf::count_pages $tpdf]
     file copy -force $tpdf $target

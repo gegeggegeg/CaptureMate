@@ -62,7 +62,26 @@ proc ::orcadai::guard {page} {
     if {![write_ok $p]} {
         error "WRITE BLOCKED: active design '$p' does not match allow pattern '[join $write_allow { | }]'"
     }
+    expect_check $p
     return $p
+}
+
+# 0.7.29: the one design this session may change (sys.expect_design); while it
+# is set, any other design that is active in Capture is refused even when the
+# allow pattern lets it be written (the user may switch designs at any time)
+proc ::orcadai::expect_check {p} {
+    variable expect_design
+    if {![info exists expect_design] || $expect_design eq ""} return
+    set a [string tolower [file normalize $p]]
+    set b [string tolower [file normalize $expect_design]]
+    if {$a ne $b} { error "WRONG DESIGN: Capture's active design is '$p', this session works on '$expect_design' only; nothing changed. Make that design active in Capture (click its tab) and try again" }
+}
+proc ::orcadai::expect_design {{path ""}} {
+    variable expect_design
+    if {$path eq ""} { return "expected design: [expr {[info exists expect_design] && $expect_design ne "" ? $expect_design : "(none)"}]" }
+    if {$path eq "off"} { set expect_design ""; return "expected design: none (only the allow pattern guards writes)" }
+    set expect_design $path
+    return "expected design: $path (any other active design is refused)"
 }
 
 # ------------------------------------------------------------------- helpers
@@ -259,8 +278,23 @@ proc ::orcadai::plan_stub {page st ref pinnum len} {
     if {![string is integer -strict $len] || $len < 10} { error "stub length must be an integer >= 10 database units" }
     lassign [find_pin $page $ref $pinnum $st] inst pin
     set cur [netname $pin $st]
-    if {$cur ne ""} { error "pin $ref.$pinnum is already on net '$cur'" }
     lassign [pin_geom $pin $st] hx hy dx dy
+    # 0.7.28: an unwired power pin (VSS, VDD ...) sits on the net of its own name
+    if {[pin_net_now $page $st $ref $pinnum] ne ""} { error "pin $ref.$pinnum is already on net '$cur'" }
+    # 0.7.29: a wire runs through the pin's end but Capture did not join them
+    # (seen after a part was moved by the engine). A stub drawn from here would
+    # join that wire's net to the new one (seen once: an enable pin nearly joined to GND).
+    set it [$page NewWiresIter $st]
+    set w [$it NextWire $st]
+    set onw ""
+    while {$w != "NULL" && $onw eq ""} {
+        lassign [pt $w GetStartPoint $st] x1 y1
+        lassign [pt $w GetEndPoint $st] x2 y2
+        if {[on_seg $hx $hy $x1 $y1 $x2 $y2]} { set onw "($x1,$y1)-($x2,$y2) of net '[cstr $w GetNetName]'" }
+        set w [$it NextWire $st]
+    }
+    catch {delete_DboPageWiresIter $it}
+    if {$onw ne ""} { error "REFUSED: $ref.$pinnum at ($hx,$hy) lies on the wire $onw but is not joined to it; a stub from here would join that net. Delete the wire and draw it again (or place the part again) first" }
     set ex [expr {$hx + $dx * $len}]
     set ey [expr {$hy + $dy * $len}]
     page_check $page $hx $hy $ex $ey "stub of $ref.$pinnum"
@@ -439,6 +473,46 @@ proc ::orcadai::connect_pin_power {ref pinnum kind lib symbol name {len 20}} {
     set page [GetActivePage]
     guard $page
     lassign [plan_stub $page $st $ref $pinnum $len] hx hy ex ey dx dy
+    # 0.7.27: on a pin that points sideways the symbol does not sit on the end
+    # of the horizontal stub (its bar would lie on the wire): the stub turns
+    # down for ground / up for power and the symbol goes at the end of that leg.
+    # 0.7.28: when the leg would cross the wires of neighbouring pins (a pin in
+    # the middle of a row), the horizontal stub is made longer until it is clear
+    set bx $ex; set by $ey
+    if {$dy == 0} {
+        set sgn [expr {$kind eq "ground" ? 1 : -1}]
+        set leg ""
+        for {set hl $len} {$hl <= 200 && $leg eq ""} {incr hl 20} {
+            set tx [expr {$hx + $dx * $hl}]
+            if {$hl > $len && [occupied $page $st [expr {$hx + $dx}] $hy $tx $hy] ne ""} break
+            foreach v {20 30 40} {
+                set ny [expr {$hy + $sgn * $v}]
+                set y1 [expr {min($hy + $sgn * 5, $ny + $sgn * 15)}]
+                set y2 [expr {max($hy + $sgn * 5, $ny + $sgn * 15)}]
+                if {[occupied $page $st [expr {$tx - 12}] $y1 [expr {$tx + 12}] $y2] eq ""} { set leg $v; set ex $tx; break }
+            }
+        }
+        if {$leg eq ""} { error "BLOCKED: no room for the $name symbol below/above a stub from $ref.$pinnum (tried stubs up to 2 in)" }
+        set bx $ex
+        set ey [expr {$hy + $sgn * $leg}]
+    }
+    # 0.7.28: a power symbol's name must not land on the name of another
+    # symbol: the stub / leg is made longer (0.2 in at a time) until it is free
+    if {$kind eq "power" && [info commands ::mate::text_items] ne ""} {
+        set tw [expr {7 * [string length $name] + 6}]
+        set syms {}
+        foreach t [::mate::text_items $page $st] { if {[lindex $t 4] in {global offpage}} { lappend syms $t } }
+        for {set k 0} {$k < 3} {incr k} {
+            set hit 0
+            foreach t $syms {
+                lassign $t bx1 by1 bx2 by2
+                if {$ex - $tw / 2 < $bx2 && $bx1 < $ex + $tw / 2 && $ey - 34 < $by2 && $by1 < $ey} { set hit 1 }
+            }
+            if {!$hit} break
+            if {[occupied $page $st [expr {$ex - 12}] [expr {$ey - 36}] [expr {$ex + 12}] [expr {$ey - 1}]] ne ""} break
+            set ey [expr {$ey - 20}]
+        }
+    }
     # the symbol itself must stay on the page too (Capture would otherwise
     # move it inside, away from the stub end)
     page_check $page [expr {$ex - 30}] [expr {$ey - 40}] [expr {$ex + 30}] [expr {$ey + 40}] "$name symbol on $ref.$pinnum"
@@ -447,7 +521,11 @@ proc ::orcadai::connect_pin_power {ref pinnum kind lib symbol name {len 20}} {
     foreach s [symbols $page $st] { lappend before [lindex $s 2] }
 
     UnSelectAll
-    PlaceWire [uu $page $hx] [uu $page $hy] [uu $page $ex] [uu $page $ey]
+    PlaceWire [uu $page $hx] [uu $page $hy] [uu $page $bx] [uu $page $by]
+    if {$by != $ey} {
+        UnSelectAll
+        PlaceWire [uu $page $bx] [uu $page $by] [uu $page $ex] [uu $page $ey]
+    }
     place_power_symbol $page $st $kind $lib $symbol $name $ex $ey
     set new [new_symbol $page $st $before]
     lassign [lindex $new 3] lx ly
@@ -472,7 +550,7 @@ proc ::orcadai::connect_pin_power {ref pinnum kind lib symbol name {len 20}} {
     UnSelectAll
     if {$sx != $ex || $sy != $ey} { error "symbol connection point is at ($sx,$sy), expected ($ex,$ey)" }
     verify_pin_net $page $st $ref $pinnum $name
-    return "OK $ref.$pinnum -> $name  stub ($hx,$hy)-($ex,$ey)  symbol offset ($ox,$oy)  replaced=$replaced"
+    return "OK $ref.$pinnum -> $name  stub ($hx,$hy)-[expr {$by != $ey ? "($bx,$by)-" : ""}]($ex,$ey)  symbol offset ($ox,$oy)  replaced=$replaced"
 }
 
 # Puts one power/ground symbol on the page at database coordinates (x,y).

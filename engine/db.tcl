@@ -202,7 +202,11 @@ proc ::orcadai::db_query {criteria {max 15}} {
 
 proc ::orcadai::db_part {pn} {
     set rows [db_rows [list [list Part_Number = $pn]]]
-    if {[llength $rows] == 0} { error "part number $pn is not an approved part in the cache" }
+    if {[llength $rows] == 0} {
+        # 0.7.28: a part number taken over from another design's cache (lib.export_cache)
+        if {[info exists ::mate::alt_rows] && [dict exists $::mate::alt_rows $pn]} { return [dict get $::mate::alt_rows $pn] }
+        error "part number $pn is not an approved part in the cache"
+    }
     return [lindex $rows 0]
 }
 
@@ -238,6 +242,7 @@ proc ::orcadai::db_symbol {row} {
 
 proc ::orcadai::db_props_of {row} {
     variable db_props
+    if {[dict exists $row _props]} { return [dict get $row _props] }
     set out {}
     foreach k $db_props {
         if {[dict exists $row $k] && [dict get $row $k] ne ""} { lappend out $k [dict get $row $k] }

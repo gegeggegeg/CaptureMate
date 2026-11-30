@@ -1,6 +1,6 @@
 # CaptureMate
 
-Lets Claude read, check and edit **OrCAD Capture 22.1** schematics.
+Lets Claude read, check and edit **OrCAD Capture 22.1** schematics. Version 0.7.32.
 
 > **Unofficial.** CaptureMate is not made, endorsed or supported by Cadence Design Systems.
 > OrCAD and Capture are trademarks of Cadence. Try it on copies of your designs first.
@@ -10,7 +10,7 @@ It has two parts:
 | Part | Where it runs | What it does |
 |---|---|---|
 | `engine/` (Tcl) | inside Capture, started by `capAutoLoad` | listens on `127.0.0.1:47100`, reads pages, places parts, wires, symbols, net names, does batch edits with rollback |
-| `mcp/` (Node.js) | Claude desktop app, as an `.mcpb` extension | 61 MCP tools: design queries, checks and the edit tools, which verify each change and roll it back on failure |
+| `mcp/` (Node.js) | Claude desktop app, as an `.mcpb` extension | 63 MCP tools: design queries, checks and the edit tools, which verify each change and roll it back on failure |
 
 The engine only edits `.DSN` files inside the folder you choose at install time (the *engine folder*).
 Everything else is opened read-only.
@@ -30,7 +30,14 @@ Everything else is opened read-only.
   - `place_part`, `connect_pin_to_net`, `route_wire`, `route_net`, `remove_part`.
   - `add_pullup`, `add_pulldown`, `add_decap(s)`, `add_series`, `fill_pins`.
   - `offpage_to_alias`, `net_rename`, `cap_replace`, `cap_set_nl`.
-  - `apply_batch` (with `dry_run` preview), `snapshot` / `diff_design`, pages, notes, `save_design`.
+  - `apply_batch` (with `dry_run` preview; also `place_db` ops that place a whole page of database parts, by placement point or by a pin, and `move_part`), `snapshot` / `diff_design`, pages, notes, `save_design`.
+  - `open_design` opens a project or design by its path; `engine_reload` loads updated engine files without restarting Capture.
+- **Drawing helpers** (`run_engine`, each verified and undone on failure):
+  - `wire.path`: polylines through given grid points, refused when a pin on a drawn wire is left unjoined.
+  - `eco.cap_row`: a row of decoupling parts (capacitors and resistors may be mixed) between a rail and ground.
+  - `eco.power` / `eco.gnd` / `eco.alias` / `eco.label` / `eco.offpage` / `eco.branch_offpage`: symbols, net names and off-pages at coordinates or on a pin's net.
+  - `page.clone`: copy a drawn page onto another under new references; `page.clone_region`: copy one block of a page (e.g. one phase of a multiphase regulator) onto the same or another page. Both check that the new parts split into nets exactly as the original, and refuse a net name that would join an existing net unless it is declared shared.
+  - `page.text_overlaps` / `page.fix_texts`: texts on texts, parts or wires, and wires through power / ground symbols; `page.rail_legs` moves symbols off the wire they sit on.
 - **Output**: `export_pdf` (Ghostscript, runs in the background), `pin_list` (GPIO / connector tables to Excel).
 - **Self test**: `selftest` runs the tools for real on a throw-away copy of a design (file name must contain `selftest`), and never saves.
 
@@ -57,6 +64,7 @@ Nothing company-specific is shipped. Put your own settings in the engine folder.
 | `device_data/*.json` (see `docs/device_data.md`) | `level_check`, `pwr_sequence` | GPIO pad voltages, supply planes, pin tolerances, required rail order of a processor |
 | `pin_rules/*.json` (see `examples/pin_rules/`) | `pin_rules_check` | datasheet rules per IC |
 | `cis_cache.tsv` | parts look-up, `cap_check`, `rating_check`, `prenetlist_check` | built by `refresh_parts_db` from your CIS database |
+| `libs/` | `place_db`, `lib.pins` | symbol cache exported from one of your designs by `run_engine lib.export_cache` (`*_CACHE.OLB`, `alt_parts.tcl`) |
 
 Without these files the checks still run. Part kinds then come from the reference designator (R12 is a resistor, C5 a capacitor), and multi-rail ICs without device data are skipped by `level_check`.
 
@@ -75,6 +83,8 @@ The tests run on a small synthetic design in `tests/fixtures/` and need no Captu
 - Capture 22.1 only (the Tcl API changes between releases).
 - `remove_part` cleans up the dead-end stub of the removed part, but nothing that joins another net.
 - Pasting a symbol occasionally finds no new symbol on the first try. Up to three retries cover it.
+- `page.clone` / `page.clone_region` do not copy no-connect markers; a renamed net name that no longer fits is left out and listed.
+- `delete_page` refuses while other designs have page windows open; clear the page (`page.clear`) and rename it instead.
 - Connectivity checks give an order, not timing. Pin directions are not in Capture's data, so drive conflicts are not found.
 
 ---
@@ -90,6 +100,7 @@ CaptureMate 讓 Claude 可以讀取、檢查、修改 OrCAD Capture 22.1 的電�
 - `device_data/`：晶片 I/O 資料。
 - `pin_rules/`：腳位規則。
 - `cis_cache.tsv`：零件快取。
+- `libs/`：從自家設計匯出的 symbol 快取。
 
 沒有這些檔案也能執行，零件類型改由位號判斷。
 

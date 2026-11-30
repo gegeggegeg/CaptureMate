@@ -1081,6 +1081,25 @@ proc ::fix::rename_rails {old new {mode report} {cell ""}} {
 
 # ------------------------------------------------- drawing at coordinates
 
+# 0.7.30: whether the wires lying on the line of (x1,y1)-(x2,y2) cover all of it
+proc ::fix::covered {page st x1 y1 x2 y2} {
+    set iv {}
+    foreach w [::orcadai::page_wires $page $st] {
+        lassign $w id a1 b1 a2 b2
+        if {$y1 == $y2 && $b1 == $b2 && $b1 == $y1} { lappend iv [list [expr {min($a1,$a2)}] [expr {max($a1,$a2)}]] }
+        if {$x1 == $x2 && $a1 == $a2 && $a1 == $x1} { lappend iv [list [expr {min($b1,$b2)}] [expr {max($b1,$b2)}]] }
+    }
+    if {$y1 == $y2} { set lo [expr {min($x1,$x2)}]; set hi [expr {max($x1,$x2)}] } else { set lo [expr {min($y1,$y2)}]; set hi [expr {max($y1,$y2)}] }
+    set reach $lo
+    foreach i [lsort -integer -index 0 $iv] {
+        lassign $i a b
+        if {$a > $reach} break
+        if {$b > $reach} { set reach $b }
+        if {$reach >= $hi} { return 1 }
+    }
+    return [expr {$reach >= $hi}]
+}
+
 # One straight wire between two points on the 0.1 in grid. Refused when it
 # would leave the page or run along an existing wire. When it joins two named
 # nets it is taken off again, unless "join" is given.
@@ -1106,11 +1125,9 @@ proc ::fix::wire_draw {x1 y1 x2 y2 {join ""}} {
     UnSelectAll
     # Capture may have merged it into a wire it continues: look for a wire
     # that now covers both end points
-    set there 0
-    foreach w [::orcadai::page_wires $page $st] {
-        lassign $w id a1 b1 a2 b2
-        if {[::orcadai::on_seg $x1 $y1 $a1 $b1 $a2 $b2] && [::orcadai::on_seg $x2 $y2 $a1 $b1 $a2 $b2]} { set there 1 }
-    }
+    # 0.7.30: Capture also cuts the new wire where it passes the end of
+    # another wire (a T): the pieces on the same line together must cover it
+    set there [::fix::covered $page $st $x1 $y1 $x2 $y2]
     if {!$there} {
         set k [::orcadai::rollback $page $st $before]
         error "VERIFY FAILED: no wire covers ($x1,$y1)-($x2,$y2) after drawing; removed $k new object(s)"
@@ -1259,12 +1276,14 @@ proc ::fix::gnd {x y {name GND} {join ""}} {
         set new [paste_symbol $page $st $src $x $y]
         set how "copied from this page"
     } else {
-        set new [::eco::place_sym $page $st power $::eco::capsym GND $name $x $y 0]
+        set cell GND
+        if {[info commands ::mate::ground_cell] ne ""} { set cell [::mate::ground_cell $name] }
+        set new [::eco::place_sym $page $st power $::eco::capsym $cell $name $x $y 0]
         if {[points [lindex $new 4] [lindex $new 5]] ne "down"} {
             delete_id [lindex $new 2]
-            error "capsym GND does not point down as placed, and this page has no downward '$name' to copy; removed"
+            error "capsym $cell does not point down as placed, and this page has no downward '$name' to copy; removed"
         }
-        set how "capsym GND"
+        set how "capsym $cell"
     }
     lassign [changes $sb [state $page $st]] moved merged
     if {[llength $merged] && $join eq ""} {

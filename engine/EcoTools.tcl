@@ -1,4 +1,4 @@
-# EcoTools.tcl -- schematic ECO helpers for CaptureMate (engine 0.7.17)
+# EcoTools.tcl -- schematic ECO helpers for CaptureMate (engine 0.7.17; off-page changes 0.7.25)
 #
 #   ::eco::nc          ref pin set|clear      no-connect marker on one pin
 #   ::eco::offpage     ref pin name           off-page connector on a pin (new stub,
@@ -133,8 +133,9 @@ proc ::eco::busy_point {page st x y skip} {
 # OFFPAGELEFT-L where it is received, BI-DIRECTIONAL for two-way signals,
 # the arrow body pointing away from the wire. dir: auto | in | out | bi
 # (auto looks at the net's connectors on other pages, then at its name).
-proc ::eco::offpage {ref pin name {len ""} {dir auto}} {
+proc ::eco::offpage {ref pin name {len ""} {dir auto} {label ""}} {
     variable capsym
+    if {$label ni {"" label nolabel}} { error "the last argument can only be label" }
     if {$len eq ""} { ::orcadai::style::learn [GetActivePage]; set len [::orcadai::style::get offpage_len] }
     lassign [ctx] st page
     lassign [pin_of $page $st $ref $pin] inst p n
@@ -145,7 +146,13 @@ proc ::eco::offpage {ref pin name {len ""} {dir auto}} {
     if {[llength $ws] == 0} {
         if {$cur ne ""} { error "$ref.$n is on net '$cur' without a wire" }
         if {$dx != 0} {
-            lassign [::orcadai::plan_stub $page $st $ref $n $len] hx hy ex ey
+            # 0.7.26: the stub may cross other wires at right angles (they do not join)
+            set crossed 0
+            if {[info commands ::mate::plan_stub_x] ne ""} {
+                lassign [::mate::plan_stub_x $page $st $ref $n $len] hx hy ex ey - - crossed
+            } else {
+                lassign [::orcadai::plan_stub $page $st $ref $n $len] hx hy ex ey
+            }
             UnSelectAll
             PlaceWire [::orcadai::uu $page $hx] [::orcadai::uu $page $hy] [::orcadai::uu $page $ex] [::orcadai::uu $page $ey]
             UnSelectAll
@@ -167,7 +174,8 @@ proc ::eco::offpage {ref pin name {len ""} {dir auto}} {
             set hx $cx; set hy $cy
         }
     } elseif {[llength $ws] == 1} {
-        if {![string equal -nocase $cur $name]} { error "$ref.$n is on net '$cur', not '$name'" }
+        # 0.7.25: a stub on an automatically named net is fine - the connector names it
+        if {![string equal -nocase $cur $name] && ![regexp {^N\d+$} $cur]} { error "$ref.$n is on net '$cur', not '$name'" }
         lassign [lindex $ws 0] wid x1 y1 x2 y2
         if {$x1 == $hx && $y1 == $hy} { set ex $x2; set ey $y2 } else { set ex $x1; set ey $y1 }
         set b [busy_point $page $st $ex $ey $wid]
@@ -222,7 +230,9 @@ proc ::eco::offpage {ref pin name {len ""} {dir auto}} {
         error "NOT DONE ($ref.$n off-page $name): $e"
     }
     catch {$page MarkModified}
-    return "OK $ref.$n -> off-page '$name' ($sym, $d, [expr {$nrot ? {turned} : {upright}}]) at ($ex,$ey)[expr {$dropped ? "; removed $dropped net name(s) from the stub" : ""}][expr {$subst ne "" ? "; '$subst' is not in capsym.olb, drew $sym" : ""}]"
+    set lab ""
+    if {$label eq "label"} { set lab [label_stub $page $st $hx $hy $ex $ey $name] }
+    return "OK $ref.$n -> off-page '$name' ($sym, $d, [expr {$nrot ? {turned} : {upright}}]) at ($ex,$ey)[expr {$dropped ? "; removed $dropped net name(s) from the stub" : ""}][expr {[info exists crossed] && $crossed ? "; the stub crosses $crossed wire(s) without joining them" : ""}]$lab[expr {$subst ne "" ? "; '$subst' is not in capsym.olb, drew $sym" : ""}]"
 }
 
 # Replace the power symbol whose connection point is (x,y) by one named newname,
@@ -317,7 +327,15 @@ proc ::eco::replace {refs pn} {
 # library to place a database symbol from: the engine's choice when that file is
 # reachable, else the library an existing instance in the design was placed from
 proc ::eco::pick_lib {row} {
+    # 0.7.28: a row from another design's cache: its exported library
+    if {[dict exists $row _lib]} { return [list [dict get $row _lib] [dict get $row Schematic_Part]] }
     lassign [::orcadai::db_symbol $row] dlib sym
+    # the CIS library is not there: the exported cache library when it has the symbol
+    if {![file exists $dlib] && [info exists ::mate::alt_libs]} {
+        foreach l $::mate::alt_libs {
+            if {[file exists $l] && ![catch {::orcadai::check_lib_part $l $sym}]} { return [list $l $sym] }
+        }
+    }
     if {[file exists $dlib]} { return [list $dlib $sym] }
     set l [lib_in_design $sym]
     if {$l ne "" && [file exists $l]} { return [list $l $sym] }
@@ -358,18 +376,41 @@ proc ::eco::place_db {pn x y {rot 0} {lib ""} {ref ""} {mirror 0}} {
     lassign [ctx] st page
     set row [::orcadai::db_part $pn]
     if {$lib eq "" || $lib eq "-"} { lassign [pick_lib $row] lib sym } else { lassign [::orcadai::db_symbol $row] - sym }
-    if {$ref ne "" && ![regexp {^[A-Za-z_][A-Za-z0-9_]*$} $ref]} { error "reference '$ref' may use letters, digits and _ only" }
+    if {$ref ne "" && ![regexp {^[A-Za-z_][A-Za-z0-9_()+.-]*$} $ref]} { error "reference '$ref' may use letters, digits and _ ( ) + . - only" }
     if {$ref ne "" && ![catch {::orcadai::find_part $page $ref $st}]} { error "$ref is already on this page" }
     set g [$page GetPhysicalGranularity]
-    lassign [::orcadai::place_any $lib $sym [expr {int(round($x * $g))}] [expr {int(round($y * $g))}] $rot [string is true -strict $mirror] $ref] ref bb pins
+    lassign [::orcadai::place_any $lib $sym [expr {int(round($x * $g))}] [expr {int(round($y * $g))}] $rot $mirror $ref] ref bb pins
     set it [$page NewPartInstsIter $st]
     set inst [$it NextPartInst $st]
     while {$inst != "NULL"} { if {[::orcadai::cstr $inst GetReference] eq $ref} break; set inst [$it NextPartInst $st] }
     catch {delete_DboPagePartInstsIter $it}
     ::orcadai::set_prop $inst Value [dict get $row Value]
     foreach {k v} [::orcadai::db_props_of $row] { catch {::orcadai::set_prop $inst $k $v} }
+    # 0.7.28: the Value the loaded BOM gives this reference (bom.load), when its
+    # part number is the one placed (the database may write 0.1uF for 100nF)
+    set bnote ""
+    if {[info exists ::mate::bom] && [dict exists $::mate::bom $ref]} {
+        lassign [dict get $::mate::bom $ref] bv bpn
+        if {$bpn ne "" && $bpn ne $pn} {
+            set bnote "; BOM has $ref as $bpn '$bv', not $pn"
+        } elseif {$bv ne "" && $bv ne [::orcadai::cstr $inst GetPartValue]} {
+            ::orcadai::set_prop $inst Value $bv
+            set bnote "; Value '$bv' from the BOM"
+        }
+    }
+    # 0.7.29: a not-fitted Value (NL/...) gets the NL colour at once, and shown
+    # properties without a value ('<Characteristic>') are hidden
+    if {[string match -nocase "NL*" [::orcadai::cstr $inst GetPartValue]]} {
+        if {![catch {::fix::nl_color apply [list $ref] nl}]} { append bnote "; NL colour" }
+    }
+    if {[info commands ::mate::hide_empty] ne ""} {
+        catch {
+            set h [::mate::hide_empty apply [list $ref]]
+            if {[regexp {apply: ([1-9]\d*)} $h -> k]} { append bnote "; $k empty propert(y/ies) hidden" }
+        }
+    }
     catch {$page MarkModified}
-    return "OK $ref ($pn) box $bb pins $pins"
+    return "OK $ref ($pn) box $bb pins $pins$bnote"
 }
 
 # --------------------------------------------------------------- strip a test point
@@ -672,9 +713,17 @@ proc ::eco::strip_offpage {x y} {
 # Branch an off-page connector named <name> from the wire point (x,y) to (ex,ey)
 # with one straight wire. (x,y) must lie on a wire of net <name> (or of the net
 # <name> will join); (ex,ey) and the path must be free.
-proc ::eco::branch_offpage {x y ex ey name} {
+#
+# 0.7.25: dir auto | in | out | bi picks the symbol and its turn the way
+# eco.offpage does (auto looks at the net's connectors on other pages, then at
+# its name) instead of "in at a right end, out at a left end"; and the pins of
+# an automatically named net may take the connector's name - that is what the
+# connector is for. Any other pin that changes net still undoes the command.
+proc ::eco::branch_offpage {x y ex ey name {dir auto} {label ""}} {
     variable capsym
     lassign [ctx] st page
+    if {$label ni {"" label nolabel}} { error "the last argument can only be label" }
+    if {$dir ni {auto in out bi}} { error "direction must be auto, in, out or bi, got '$dir'" }
     if {$x != $ex && $y != $ey} { error "branch must be horizontal or vertical" }
     set onwire 0
     set it [$page NewWiresIter $st]
@@ -693,14 +742,37 @@ proc ::eco::branch_offpage {x y ex ey name} {
     UnSelectAll
     PlaceWire [::orcadai::uu $page $x] [::orcadai::uu $page $y] [::orcadai::uu $page $ex] [::orcadai::uu $page $ey]
     UnSelectAll
+    set named {}
+    set subst ""
+    set d $dir
+    set nrot 0
     if {[catch {
-        set sym [expr {$ex >= $x ? "OFFPAGELEFT-L" : "OFFPAGELEFT-R"}]
-        place_sym $page $st offpage $capsym $sym $name $ex $ey
+        set side [expr {$ex >= $x ? "right" : "left"}]
+        if {$ey == $y} {
+            set d [::orcadai::style::offpage_dir $page $name $dir]
+            lassign [::orcadai::style::offpage_shape $d $side] sym nrot
+            # capsym.olb of Capture 22.1 has no BI-DIRECTIONAL off-page symbol
+            if {![::orcadai::lib_has $capsym $sym]} {
+                set subst $sym
+                lassign [::orcadai::style::offpage_shape in $side] sym nrot
+                if {![::orcadai::lib_has $capsym $sym]} { error "neither '$subst' nor '$sym' is in $capsym" }
+            }
+        } else {
+            # up / down branch: no drawing rule learned for it, as before 0.7.25
+            set sym [expr {$ex >= $x ? "OFFPAGELEFT-L" : "OFFPAGELEFT-R"}]
+            set d "-"
+        }
+        place_sym $page $st offpage $capsym $sym $name $ex $ey $nrot
         set bad {}
         foreach p [::orcadai::all_pins $page $st] {
             lassign $p key net
             set q [lsearch -exact -index 0 -inline $pinsB $key]
-            if {$q ne "" && [lindex $q 1] ne $net && !([regexp {^N\d+$} $net] && [regexp {^N\d+$} [lindex $q 1]])} { lappend bad "$key [lindex $q 1]->$net" }
+            if {$q eq ""} continue
+            set old [lindex $q 1]
+            if {$old eq $net} continue
+            if {[regexp {^N\d+$} $net] && [regexp {^N\d+$} $old]} continue
+            if {[regexp {^N\d+$} $old] && [string equal -nocase $net $name]} { lappend named $key; continue }
+            lappend bad "$key $old->$net"
         }
         if {[llength $bad]} { error "pins changed: [join $bad {; }]" }
     } e]} {
@@ -708,5 +780,19 @@ proc ::eco::branch_offpage {x y ex ey name} {
         error "NOT DONE (branch off-page $name): $e"
     }
     catch {$page MarkModified}
-    return "OK off-page '$name' branched from ($x,$y) to ($ex,$ey)"
+    set lab ""
+    if {$label eq "label" && $ey == $y} { set lab [label_stub $page $st $x $y $ex $ey $name] }
+    return "OK off-page '$name' ($sym, $d, [expr {$nrot ? {turned} : {upright}}]) branched from ($x,$y) to ($ex,$ey)$lab[expr {[llength $named] ? "; [llength $named] pin(s) of an automatically named net are now on '$name': [join $named {, }]" : ""}][expr {$subst ne "" ? "; '$subst' is not in capsym.olb, drew $sym" : ""}]"
+}
+
+# 0.7.26: net name written on the horizontal wire (x1,y1)-(x2,y2) that ends at an
+# off-page connector, as many engineers draw it (option "label"). Returns a note
+# for the result; a name that does not fit is reported, the connector stays.
+proc ::eco::label_stub {page st x1 y1 x2 y2 name} {
+    if {$y1 != $y2} { return "; net name not written (the wire is not horizontal)" }
+    set a [expr {min($x1,$x2)}]; set b [expr {max($x1,$x2)}]
+    set need [expr {7 * [string length $name] + 20}]
+    if {$b - $a < $need} { return "; net name not written: the wire is [expr {$b - $a}] long, '$name' needs about $need" }
+    if {[catch {::fix::alias [expr {$a + 10}] $y1 $name} e]} { return "; net name not written: $e" }
+    return "; net name '$name' written on the wire at ([expr {$a + 10}],$y1)"
 }

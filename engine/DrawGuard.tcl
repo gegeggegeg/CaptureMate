@@ -142,7 +142,13 @@ proc ::orcadai::is_auto_net {n} { return [regexp {^N\d+$} $n] }
 # The net a pin is on now ("" = none).
 proc ::orcadai::pin_net_now {page st ref n} {
     lassign [find_pin $page $ref $n $st] inst pin
-    return [netname $pin $st]
+    set cur [netname $pin $st]
+    # 0.7.28: an unwired power pin (VSS, VDD ...) is on the net of its own name: free
+    if {$cur ne "" && [string equal -nocase $cur [cstr $pin GetPinName]]} {
+        lassign [pin_geom $pin $st] hx hy
+        if {![llength [::eco::wires_at $page $st $hx $hy]]} { return "" }
+    }
+    return $cur
 }
 
 # Write the net name on a horizontal wire of the net the pin is already on.
@@ -159,17 +165,40 @@ proc ::orcadai::label_pin_net {ref pin net} {
     if {![is_auto_net $cur]} { error "$ref.$n is on the named net '$cur'; writing '$net' there would join two nets. Rename with net_rename instead" }
     set need [alias_len $net]
     set best ""
-    foreach w [page_wires $page $st] {
-        lassign $w id x1 y1 x2 y2 wn
-        if {$wn ne $cur || $y1 != $y2} continue
-        set len [expr {abs($x2 - $x1)}]
-        if {$len < $need} continue
-        set ax [expr {min($x1,$x2) + 10}]
-        # room for the text just above the wire
-        if {[occupied $page $st $ax [expr {$y1 - 14}] [expr {$ax + $need - 10}] [expr {$y1 - 2}]] ne ""} continue
-        if {$best eq "" || $len > [lindex $best 1]} { set best [list $w $len $ax $y1] }
+    # 0.7.29: the free-room test also sees the texts of parts, net names and
+    # symbols (as page.text_overlaps does), and a short net may have its name
+    # run past the end of its wire when nothing is there.
+    set items {}; set bodies {}; set pwires {}
+    set textaware [expr {[info commands ::mate::hit_any] ne "" && [info commands ::mate::text_items] ne ""}]
+    if {$textaware} {
+        set items [::mate::text_items $page $st]
+        set it [$page NewPartInstsIter $st]
+        set inst [$it NextPartInst $st]
+        while {$inst != "NULL"} { lappend bodies [concat [bbox_of $inst $st] [cstr $inst GetReference]]; set inst [$it NextPartInst $st] }
+        catch {delete_DboPagePartInstsIter $it}
+        set pwires [::mate::page_wires $page $st]
     }
-    if {$best eq ""} { error "no horizontal wire of net '$cur' is free and long enough ([expr {$need / 100.0}] in) for the name '$net'" }
+    set tw [expr {7 * [string length $net] + 4}]
+    foreach pass {0 1} {
+        foreach w [page_wires $page $st] {
+            lassign $w id x1 y1 x2 y2 wn
+            if {$wn ne $cur || $y1 != $y2} continue
+            set len [expr {abs($x2 - $x1)}]
+            set lo [expr {min($x1,$x2)}]; set hi [expr {max($x1,$x2)}]
+            if {$pass == 0 && $len < $need} continue
+            if {$pass == 1 && $len < 20} continue
+            set xmax [expr {$pass == 0 ? $hi - $need + 10 : $hi - 10}]
+            for {set ax [expr {$lo + 10}]} {$ax <= $xmax} {incr ax 10} {
+                if {$textaware} {
+                    if {[::mate::hit_any [expr {$ax + 1}] [expr {$y1 - 11}] [expr {$ax + $tw - 1}] [expr {$y1 - 3}] $items $bodies $pwires "" -1]} continue
+                } elseif {[occupied $page $st $ax [expr {$y1 - 14}] [expr {$ax + $need - 10}] [expr {$y1 - 2}]] ne ""} continue
+                if {$best eq "" || $len > [lindex $best 1]} { set best [list $w $len $ax $y1] }
+                break
+            }
+        }
+        if {$best ne ""} break
+    }
+    if {$best eq ""} { error "no horizontal wire of net '$cur' has free room ([expr {$need / 100.0}] in) for the name '$net', even letting the name run past the end of a wire" }
     lassign $best w len ax ay
     page_check $page $ax $ay [expr {$ax + $need}] $ay "net name '$net'"
     UnSelectAll
@@ -203,7 +232,7 @@ proc ::orcadai::join_pin_to_wire {ref pin {max 200}} {
     if {![string is integer -strict $max] || $max < 10} { error "max must be an integer >= 10 (database units)" }
     set n [pin_number $page $ref $pin $st]
     lassign [find_pin $page $ref $n $st] inst p
-    if {[netname $p $st] ne ""} { error "$ref.$n is already on net '[netname $p $st]'" }
+    if {[pin_net_now $page $st $ref $n] ne ""} { error "$ref.$n is already on net '[netname $p $st]'" }
     lassign [pin_geom $p $st] hx hy dx dy
     set W [page_wires $page $st]
     set hit ""

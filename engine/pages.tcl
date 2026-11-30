@@ -31,6 +31,7 @@ proc ::orcadai::pg_guard {path} {
     if {![::orcadai::write_ok $path]} {
         error "WRITE BLOCKED: active design '$path' does not match allow pattern '[join $write_allow { | }]'"
     }
+    ::orcadai::expect_check $path
 }
 
 proc ::orcadai::pg_tbs {pg st} {
