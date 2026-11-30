@@ -1,0 +1,28 @@
+[
+  {
+    "type": "gpio_pads",
+    "label": "Example SoC",
+    "match": "EXAMPLE-SOC",
+    "min_pins": 100,
+    "domain": "standby",
+    "pads": { "GPIO_A0": [1.8, "Primary"], "GPIO_A1": [3.3, "Primary"], "GPIO_D0": [3.3, "DSW"] }
+  },
+  {
+    "type": "rail_order",
+    "label": "Example SoC",
+    "match": "EXAMPLE-SOC",
+    "pin_prefix": "^VCC",
+    "min_pins": 100,
+    "groups": [
+      { "label": "core", "pins": ["^VCC_CORE"] },
+      { "label": "1.8 V I/O", "pins": ["^VCC_1P8"] },
+      { "label": "3.3 V I/O", "pins": ["^VCC_3P3"] }
+    ]
+  },
+  {
+    "type": "device_io",
+    "match": "EXAMPLE-PHY",
+    "io": "^VDDIO$",
+    "tol": ["^(SDA|SCL)$", 3.6]
+  }
+]
