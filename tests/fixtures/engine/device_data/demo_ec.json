@@ -1,0 +1,12 @@
+[
+  {
+    "type": "pin_planes",
+    "label": "DEMO-EC",
+    "match": "^DEMO-EC$",
+    "default": "VSTBY",
+    "planes": { "VDD18": ["B1"] },
+    "v5t": [],
+    "unknown": [],
+    "pins": {}
+  }
+]
