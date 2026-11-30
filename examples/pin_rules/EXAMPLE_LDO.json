@@ -1,0 +1,62 @@
+{
+  "part": "Example 3-pin-enable LDO (fictional, shows the format)",
+  "match": {
+    "value": "EXAMPLE-LDO"
+  },
+  "datasheet": "example-ldo-datasheet.pdf rev A",
+  "status": "draft",
+  "rules": [
+    {
+      "id": "vin",
+      "type": "rail",
+      "pins": [
+        "1"
+      ],
+      "min": 2.5,
+      "max": 5.5,
+      "ref": "Recommended operating conditions, p.4"
+    },
+    {
+      "id": "gnd",
+      "type": "ground",
+      "pins": [
+        "4"
+      ],
+      "ref": "Pin description, p.3"
+    },
+    {
+      "id": "en",
+      "type": "logic",
+      "pins": [
+        "3"
+      ],
+      "expect": "not_open",
+      "sev": "E",
+      "note": "EN has no internal pull: tie it or drive it",
+      "ref": "Pin description, p.3"
+    },
+    {
+      "id": "pg_pull",
+      "type": "pull",
+      "pins": [
+        "5"
+      ],
+      "to": "rail",
+      "ohms": 100000,
+      "tol": 0.5,
+      "rail_max": 5.5,
+      "note": "PG is open drain: needs a 50k-150k pull-up to at most 5.5 V",
+      "ref": "Power-good, p.7"
+    },
+    {
+      "id": "abs_max",
+      "type": "max_v",
+      "pins": [
+        "3",
+        "5"
+      ],
+      "max": 6.0,
+      "ref": "Absolute maximum ratings, p.2"
+    }
+  ]
+}
