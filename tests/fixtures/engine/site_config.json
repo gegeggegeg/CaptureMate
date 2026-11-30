@@ -1,0 +1,6 @@
+{
+  "pn_kinds": { "R": "^RES-", "C": "^CAP-" },
+  "connector_pn": "^CON-",
+  "fuse_pn": "^FUS-",
+  "other_models": ["OTHERBOARD-\\d"]
+}
